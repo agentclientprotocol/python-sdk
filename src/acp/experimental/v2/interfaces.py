@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import AnyUrl, TypeAdapter
 
@@ -10,6 +10,10 @@ from acp.utils import param_model
 
 from . import schema
 from .meta import AGENT_METHODS, CLIENT_METHODS
+
+if TYPE_CHECKING:
+    from .agent import AgentSideConnection
+    from .client import ClientSideConnection
 
 SetConfigOptionRequest = schema.SetSessionConfigOptionRequest
 CreateElicitationRequest = schema.CreateElicitationRequest
@@ -173,6 +177,12 @@ class Agent(Protocol):
         self, session_id: str, terminal_id: str, **kwargs: Any
     ) -> schema.CancelTerminalResponse: ...
 
+    async def ext_method(self, method: str, params: Any) -> Any: ...
+
+    async def ext_notification(self, method: str, params: Any) -> None: ...
+
+    def on_connect(self, conn: AgentSideConnection) -> None: ...
+
 
 class Client(Protocol):
     """Client handlers for ACP v2; only override the methods you support."""
@@ -241,3 +251,9 @@ class Client(Protocol):
         accounts: list[schema.AuthAccount] | None = None,
         **kwargs: Any,
     ) -> None: ...
+
+    async def ext_method(self, method: str, params: Any) -> Any: ...
+
+    async def ext_notification(self, method: str, params: Any) -> None: ...
+
+    def on_connect(self, conn: ClientSideConnection) -> None: ...
