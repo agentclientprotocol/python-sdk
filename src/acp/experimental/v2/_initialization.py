@@ -29,82 +29,69 @@ class InitializationState:
         self._lock = asyncio.Lock()
         self._locked = False
 
-    @property
-    def phase(self) -> InitializationPhase:
-        return self._phase
-
-    def begin(self, request: schema.InitializeRequest) -> None:
-        if self._phase != "uninitialized":
-            raise RequestError.invalid_request({"details": "ACP v2 connections may only be initialized once"})
+    def begin(self, request: schema.InitializeRequest) -> bool:
+        if self._locked or self._phase in {"initializing", "failed"}:
+            raise RequestError.invalid_request({"details": "ACP v2 connection cannot initialize at this point"})
         if request.protocol_version != PROTOCOL_VERSION:
             raise RequestError.invalid_params({
                 "expectedProtocolVersion": PROTOCOL_VERSION,
                 "receivedProtocolVersion": request.protocol_version,
             })
+        was_initialized = self._phase == "initialized"
         self._phase = "initializing"
+        self._ready.clear()
+        return was_initialized
 
     def complete(self, response: schema.InitializeResponse) -> None:
-        if self._phase != "initializing":
-            raise RequestError.invalid_request({"details": "ACP v2 initialization is not in progress"})
         if response.protocol_version != PROTOCOL_VERSION:
             raise RequestError.invalid_request({
                 "expectedProtocolVersion": PROTOCOL_VERSION,
                 "receivedProtocolVersion": response.protocol_version,
             })
+        self.mark_initialized()
+
+    def mark_initialized(self) -> None:
         self._phase = "initialized"
-        self._failure = None
         self._ready.set()
 
     def fail(self, error: BaseException) -> None:
-        if self._phase == "initialized":
-            return
         self._phase = "failed"
         self._failure = error
         self._ready.set()
-
-    async def initialized(self) -> None:
-        if self._phase in {"uninitialized", "initializing"}:
-            await self._ready.wait()
-        if self._phase == "initialized":
-            return
-        if self._failure is not None:
-            raise self._failure
-        raise RequestError.invalid_request({"details": "ACP v2 connection has not been initialized"})
 
     async def initialize_agent(
         self, params: Any, handle: Callable[[dict[str, Any]], Awaitable[schema.InitializeResponse]]
     ) -> schema.InitializeResponse:
         async with self._lock:
             if self._locked:
-                raise RequestError.invalid_request({"details": "ACP v2 connections may only be initialized once"})
+                raise RequestError.invalid_request({
+                    "details": "ACP v2 connection cannot initialize after another request"
+                })
             requested = read_protocol_version(params)
             if requested < PROTOCOL_VERSION:
                 raise RequestError.unsupported_protocol_version(requested, [PROTOCOL_VERSION])
             normalized = {**params, "protocolVersion": PROTOCOL_VERSION}
 
-            was_initialized = self._phase == "initialized"
+            previous_phase = self._phase
             self._phase = "initializing"
-            self._ready.clear()
             try:
                 response = await handle(normalized)
                 self.complete(response)
-            except BaseException as error:
-                if was_initialized:
-                    self._phase = "initialized"
-                    self._ready.set()
-                else:
-                    self.fail(error)
+            except BaseException:
+                self._phase = previous_phase
                 raise
             return response
 
+    def require_initialized(self, method: str) -> None:
+        if self._phase != "initialized":
+            raise RequestError.invalid_request({"details": f"ACP v2 connection must be initialized before {method!r}"})
+
     async def require(self, method: str, *, lock: bool = False) -> None:
         async with self._lock:
-            if self._phase == "initialized":
-                if lock:
-                    self._locked = True
-                return
-            if self._phase != "initializing":
-                raise RequestError.invalid_request({
-                    "details": f"ACP v2 connection must be initialized before {method!r}"
-                })
-        await self.initialized()
+            if self._phase == "initializing":
+                await self._ready.wait()
+                if self._failure is not None:
+                    raise self._failure
+            self.require_initialized(method)
+            if lock:
+                self._locked = True

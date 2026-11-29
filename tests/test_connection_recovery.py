@@ -3,13 +3,40 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from acp._transport import memory_transport_pair
+from acp.agent.connection import AgentSideConnection
+from acp.client.connection import ClientSideConnection
 from acp.connection import Connection
 from acp.exceptions import RequestError
+from acp.experimental import v2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connect", [AgentSideConnection, ClientSideConnection, v2.AgentSideConnection, v2.ClientSideConnection]
+)
+async def test_on_connect_failure_does_not_start_receiving(connect: Callable[..., Any]) -> None:
+    class FailingHooks:
+        def on_connect(self, connection: Any) -> None:
+            self.connection = connection
+            raise RuntimeError("on_connect failed")
+
+    peer, transport = memory_transport_pair()
+    hooks = FailingHooks()
+    tasks = asyncio.all_tasks()
+    try:
+        with pytest.raises(RuntimeError, match="on_connect failed"):
+            connect(hooks, transport)
+        assert asyncio.all_tasks() == tasks
+    finally:
+        await hooks.connection.close()
+        await peer.close()
 
 
 async def _noop_handler(method: str, params: Any, is_notification: bool) -> Any:

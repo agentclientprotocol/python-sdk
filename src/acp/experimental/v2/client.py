@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from pydantic import AnyUrl, BaseModel
 
+from acp.exceptions import RequestError
 from acp.utils import param_model
 
 from . import schema
@@ -13,7 +14,7 @@ from ._methods import AGENT_REQUESTS_BY_METHOD
 from ._params import build_config_request, build_request
 from ._router import MethodRouter
 from ._schema_base import WIRE_VALIDATION_CONTEXT
-from .agent import _dump, _extension_method
+from .agent import _dump
 from .interfaces import Client, SetConfigOptionRequest
 from .meta import AGENT_METHODS
 
@@ -38,13 +39,17 @@ class ClientSideConnection:
         client: object,
         input_stream: Any,
         output_stream: Any = None,
+        *,
+        listening: bool = True,
         **connection_kwargs: Any,
     ) -> None:
         self._state = InitializationState()
         router = _ClientRouter(client, self._state)
-        self._conn = open_connection(router, input_stream, output_stream, **connection_kwargs)
+        self._conn = open_connection(router, input_stream, output_stream, listening=False, **connection_kwargs)
         if on_connect := getattr(client, "on_connect", None):
             on_connect(self)
+        if listening:
+            self._conn.start_listening()
 
     @param_model(schema.InitializeRequest)
     async def initialize(
@@ -59,9 +64,21 @@ class ClientSideConnection:
             {"protocol_version": protocol_version, "info": info, "capabilities": capabilities},
             kwargs,
         )
-        self._state.begin(request)
+        was_initialized = self._state.begin(request)
         try:
             response = await self._conn.send_request(AGENT_METHODS["initialize"], _dump(request))
+        except RequestError as error:
+            if was_initialized:
+                self._state.mark_initialized()
+            else:
+                self._state.fail(error)
+                await self._conn.close()
+            raise
+        except BaseException as error:
+            self._state.fail(error)
+            await self._conn.close()
+            raise
+        try:
             parsed = schema.InitializeResponse.model_validate(response, context=WIRE_VALIDATION_CONTEXT)
             self._state.complete(parsed)
         except BaseException as error:
@@ -348,18 +365,18 @@ class ClientSideConnection:
         )
 
     async def ext_method(self, method: str, params: Any = None) -> Any:
-        await self._state.require(method)
-        return await self._conn.send_request(_extension_method(method), params)
+        await self._state.require(method, lock=True)
+        return await self._conn.send_request(f"_{method}", params)
 
     async def ext_notification(self, method: str, params: Any = None) -> None:
         await self._state.require(method)
-        await self._conn.send_notification(_extension_method(method), params)
+        await self._conn.send_notification(f"_{method}", params)
 
     async def close(self) -> None:
         await self._conn.close()
 
     async def _request(self, method: str, request: BaseModel) -> Any:
-        await self._state.require(method)
+        await self._state.require(method, lock=True)
         spec = AGENT_REQUESTS_BY_METHOD[method]
         response = await self._conn.send_request(method, _dump(request))
         if response is None and spec.empty_response:

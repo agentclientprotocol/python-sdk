@@ -95,18 +95,8 @@ class _AgentNegotiationHandler:
 
         if self._v2_agent is not None and requested >= v2.PROTOCOL_VERSION:
             selected = v2.PROTOCOL_VERSION
-            handler = (
-                self._selected
-                if self._selected is not None and self._selected_version == selected
-                else V2AgentSideConnection.attach(self._v2_agent, connection)[1]
-            )
         elif self._v1_agent is not None and requested >= v1_meta.PROTOCOL_VERSION:
             selected = v1_meta.PROTOCOL_VERSION
-            handler = (
-                self._selected
-                if self._selected is not None and self._selected_version == selected
-                else V1AgentSideConnection.attach(self._v1_agent, connection)[1]
-            )
         else:
             supported = [
                 version
@@ -117,6 +107,19 @@ class _AgentNegotiationHandler:
                 if implementation is not None
             ]
             raise RequestError.unsupported_protocol_version(requested, supported)
+
+        if self._selected_version is not None and selected != self._selected_version:
+            raise RequestError.invalid_request({
+                "details": f"ACP connection already negotiated protocol {self._selected_version}"
+            })
+        if self._selected is not None:
+            handler = self._selected
+        elif selected == v2.PROTOCOL_VERSION and self._v2_agent is not None:
+            handler = V2AgentSideConnection.attach(self._v2_agent, connection)[1]
+        elif self._v1_agent is not None:
+            handler = V1AgentSideConnection.attach(self._v1_agent, connection)[1]
+        else:
+            raise RuntimeError("No agent factory configured for selected protocol")
         if selected == v1_meta.PROTOCOL_VERSION:
             params = _normalize_v1_initialize(params, requested)
         response = await handler(method, params, False)
@@ -138,11 +141,8 @@ class AgentProtocolConnection:
     def __init__(self, connection: Connection) -> None:
         self._connection = connection
 
-    async def _listen(self) -> None:
-        await self._connection.main_loop()
-
     async def listen(self) -> None:
-        await self._listen()
+        await self._connection.main_loop()
 
     async def close(self) -> None:
         await self._connection.close()
@@ -214,6 +214,6 @@ class AgentProtocolRouter:
             **connection_kwargs,
         )
         try:
-            await connection._listen()
+            await connection.listen()
         finally:
             await asyncio.shield(connection.close())

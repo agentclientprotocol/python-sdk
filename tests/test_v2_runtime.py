@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from acp._transport import memory_transport_pair
+from acp.connection import StreamDirection, StreamEvent
 from acp.exceptions import RequestError
 from acp.experimental import AgentProtocolRouter, v2
 
@@ -298,6 +299,92 @@ async def test_v2_runtime_rejects_a_mismatched_initialize_response() -> None:
 
 
 @pytest.mark.asyncio
+async def test_client_can_reinitialize_until_its_first_other_request() -> None:
+    client_transport, agent_transport = memory_transport_pair()
+    info = initialize_request().info
+    async with (
+        v2.AgentSideConnection(ExtensionAgent(), agent_transport),
+        v2.ClientSideConnection(Client(), client_transport) as client,
+    ):
+        await client.initialize(v2.PROTOCOL_VERSION, info)
+        await client.ext_notification("vendor/event")
+        await client.initialize(v2.PROTOCOL_VERSION, info)
+
+        assert await client.ext_method("vendor/do") == {"method": "vendor/do", "params": None}
+        with pytest.raises(RequestError, check=lambda error: error.code == -32600):
+            await client.initialize(v2.PROTOCOL_VERSION, info)
+
+
+@pytest.mark.asyncio
+async def test_client_keeps_previous_initialization_when_a_repeat_is_rejected() -> None:
+    class RejectingAgent(ExtensionAgent):
+        async def initialize(
+            self, protocol_version: int, info: v2.schema.Implementation, **kwargs: Any
+        ) -> v2.schema.InitializeResponse:
+            if info.name == "reject":
+                raise RequestError.invalid_params()
+            return await super().initialize(protocol_version, info, **kwargs)
+
+    client_transport, agent_transport = memory_transport_pair()
+    async with (
+        v2.AgentSideConnection(RejectingAgent(), agent_transport),
+        v2.ClientSideConnection(Client(), client_transport) as client,
+    ):
+        await client.initialize(v2.PROTOCOL_VERSION, initialize_request().info)
+        with pytest.raises(RequestError, check=lambda error: error.code == -32602):
+            await client.initialize(v2.PROTOCOL_VERSION, v2.schema.Implementation(name="reject", version="1"))
+        assert await client.ext_method("vendor/do") == {"method": "vendor/do", "params": None}
+
+
+@pytest.mark.asyncio
+async def test_client_closes_on_incompatible_repeat_initialize_response() -> None:
+    peer, client_transport = memory_transport_pair()
+    info = initialize_request().info
+    async with v2.ClientSideConnection(Client(), client_transport) as client:
+        first = asyncio.create_task(client.initialize(v2.PROTOCOL_VERSION, info))
+        req1 = await asyncio.wait_for(peer.receive(), timeout=2)
+        await peer.send({
+            "jsonrpc": "2.0",
+            "id": req1["id"],
+            "result": {"protocolVersion": v2.PROTOCOL_VERSION, "info": {"name": "raw", "version": "1"}},
+        })
+        await asyncio.wait_for(first, timeout=2)
+
+        repeat = asyncio.create_task(client.initialize(v2.PROTOCOL_VERSION, info))
+        req2 = await asyncio.wait_for(peer.receive(), timeout=2)
+        await peer.send({
+            "jsonrpc": "2.0",
+            "id": req2["id"],
+            "result": {"protocolVersion": 1, "info": {"name": "raw", "version": "1"}},
+        })
+        with pytest.raises(RequestError, check=lambda error: error.code == -32600):
+            await asyncio.wait_for(repeat, timeout=2)
+        with pytest.raises(RequestError, check=lambda error: error.code == -32600):
+            await client.ext_method("vendor/do")
+
+
+@pytest.mark.asyncio
+async def test_agent_cannot_send_during_initialize() -> None:
+    class SendingAgent(ExtensionAgent):
+        async def initialize(
+            self, protocol_version: int, info: v2.schema.Implementation, **kwargs: Any
+        ) -> v2.schema.InitializeResponse:
+            with pytest.raises(RequestError, check=lambda error: error.code == -32600):
+                await self.connection.ext_method("vendor/do")
+            with pytest.raises(RequestError, check=lambda error: error.code == -32600):
+                await asyncio.create_task(self.connection.ext_notification("vendor/event"))
+            return await super().initialize(protocol_version, info, **kwargs)
+
+    client_transport, agent_transport = memory_transport_pair()
+    async with (
+        v2.AgentSideConnection(SendingAgent(), agent_transport),
+        v2.ClientSideConnection(ExtensionClient(), client_transport) as client,
+    ):
+        for _ in range(2):
+            await asyncio.wait_for(client.initialize(v2.PROTOCOL_VERSION, initialize_request().info), timeout=2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("echo_before_response", [True, False])
 async def test_session_updates_are_delivered_independently_from_prompt(echo_before_response: bool) -> None:
     client_transport, agent_transport = memory_transport_pair()
@@ -430,12 +517,13 @@ def test_v2_public_entry_point_is_explicit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_extension_and_notification_names_are_explicit() -> None:
+async def test_extension_names_are_prefixed_only_on_the_wire() -> None:
     client_transport, agent_transport = memory_transport_pair()
     agent = ExtensionAgent()
     client = ExtensionClient()
     agent_connection = v2.AgentSideConnection(agent, agent_transport)
-    client_connection = v2.ClientSideConnection(client, client_transport)
+    wire: list[StreamEvent] = []
+    client_connection = v2.ClientSideConnection(client, client_transport, observers=[wire.append])
 
     try:
         assert agent.connection is agent_connection
@@ -444,21 +532,25 @@ async def test_extension_and_notification_names_are_explicit() -> None:
             protocol_version=v2.PROTOCOL_VERSION, info=v2.schema.Implementation(name="test-client", version="1.0.0")
         )
 
-        assert await client_connection.ext_method("_vendor/do", {"value": 1}) == {
-            "method": "_vendor/do",
+        assert await client_connection.ext_method("vendor/do", {"value": 1}) == {
+            "method": "vendor/do",
             "params": {"value": 1},
         }
-        assert await agent_connection.ext_method("_vendor/read", {"value": 2}) == {
-            "method": "_vendor/read",
+        assert await agent_connection.ext_method("vendor/read", {"value": 2}) == {
+            "method": "vendor/read",
             "params": {"value": 2},
         }
-        with pytest.raises(ValueError, match="must start with '_'"):
-            await client_connection.ext_method("vendor/do")
-
-        await client_connection.ext_notification("_vendor/event", {"value": 1})
-        await agent_connection.ext_notification("_vendor/event", {"value": 2})
-        assert await asyncio.wait_for(agent.notifications.get(), timeout=1) == ("_vendor/event", {"value": 1})
-        assert await asyncio.wait_for(client.notifications.get(), timeout=1) == ("_vendor/event", {"value": 2})
+        await client_connection.ext_notification("vendor/event", {"value": 1})
+        await agent_connection.ext_notification("vendor/event", {"value": 2})
+        assert await asyncio.wait_for(agent.notifications.get(), timeout=1) == ("vendor/event", {"value": 1})
+        assert await asyncio.wait_for(client.notifications.get(), timeout=1) == ("vendor/event", {"value": 2})
+        assert [(event.direction, event.message["method"]) for event in wire if "method" in event.message] == [
+            (StreamDirection.OUTGOING, "initialize"),
+            (StreamDirection.OUTGOING, "_vendor/do"),
+            (StreamDirection.INCOMING, "_vendor/read"),
+            (StreamDirection.OUTGOING, "_vendor/event"),
+            (StreamDirection.INCOMING, "_vendor/event"),
+        ]
 
         await client_connection.cancel_session(session_id="session-1")
         await client_connection.notify_mcp(server_id="mcp-1", request_id="r", method="notifications/progress")
@@ -489,9 +581,9 @@ async def test_inherited_extension_hooks_are_unimplemented() -> None:
         await client_connection.initialize(protocol_version=request.protocol_version, info=request.info)
 
         with patch.object(v2.Agent, "ext_notification", autospec=True) as notification:
-            await client_connection.ext_notification("_vendor/event")
+            await client_connection.ext_notification("vendor/event")
             with pytest.raises(RequestError, check=lambda error: error.code == -32601):
-                await client_connection.ext_method("_vendor/ping")
+                await client_connection.ext_method("vendor/ping")
             notification.assert_not_called()
 
 
@@ -506,7 +598,7 @@ async def test_unhandled_notifications_are_ignored(caplog: pytest.LogCaptureFixt
             protocol_version=v2.PROTOCOL_VERSION, info=v2.schema.Implementation(name="test-client", version="1.0.0")
         )
         await agent_connection.session_update(session_id="session-1", update=v2.schema.IdleSessionStateUpdate())
-        await client_connection.ext_notification("_vendor/event")
+        await client_connection.ext_notification("vendor/event")
         await asyncio.sleep(0)
         await asyncio.sleep(0)
 
@@ -582,7 +674,9 @@ async def test_expanded_union_calls_round_trip_with_metadata() -> None:
             url="https://example.com/",
             trace="url",
         )
-        await agent_connection.create_elicitation("Input", "vendor/custom", request_id="rpc-7")
+        await agent_connection.create_elicitation(
+            "Input", "vendor/custom", request_id="rpc-7", elicitation_id="custom-id"
+        )
         assert elicitations[0]["session_id"] == "s"
         assert elicitations[0]["tool_call_id"] == "tool"
         assert elicitations[0]["trace"] == "form"
@@ -591,6 +685,7 @@ async def test_expanded_union_calls_round_trip_with_metadata() -> None:
         assert elicitations[1]["elicitation_id"] == "e"
         assert elicitations[1]["trace"] == "url"
         assert elicitations[2]["request_id"] == "rpc-7"
+        assert elicitations[2]["elicitationId"] == "custom-id"
         with pytest.raises(ValueError, match="either session_id or request_id"):
             await agent_connection.create_elicitation("Input", "vendor/custom")
         with pytest.raises(ValueError, match="either session_id or request_id"):
@@ -619,7 +714,7 @@ async def test_cancelling_a_request_cancels_the_remote_handler() -> None:
         await client_connection.initialize(
             protocol_version=v2.PROTOCOL_VERSION, info=v2.schema.Implementation(name="test-client", version="1.0.0")
         )
-        request = asyncio.create_task(client_connection.ext_method("_vendor/slow"))
+        request = asyncio.create_task(client_connection.ext_method("vendor/slow"))
         await asyncio.wait_for(started.wait(), timeout=1)
 
         request.cancel()
@@ -1094,7 +1189,7 @@ async def test_repeat_initialize_serializes_with_requests_and_ignores_notificati
             assert replies[2]["result"]["protocolVersion"] == 2
         else:
             assert replies[2]["error"]["code"] == -32600
-        assert replies[3]["result"] == {"method": "_vendor/ping", "params": {}}
+        assert replies[3]["result"] == {"method": "vendor/ping", "params": {}}
 
         await peer.send({**initialize, "id": 4})
         assert (await asyncio.wait_for(peer.receive(), timeout=2))["error"]["code"] == -32600

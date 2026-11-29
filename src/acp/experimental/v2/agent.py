@@ -48,8 +48,7 @@ class AgentSideConnection:
         agent: object,
         input_stream: Any,
         output_stream: Any = None,
-        *,
-        _listening: bool = True,
+        listening: bool = True,
         **connection_kwargs: Any,
     ) -> None:
         self._state = InitializationState()
@@ -58,11 +57,13 @@ class AgentSideConnection:
             router,
             input_stream,
             output_stream,
-            listening=_listening,
+            listening=False,
             **connection_kwargs,
         )
         if on_connect := getattr(agent, "on_connect", None):
             on_connect(self)
+        if listening:
+            self._conn.start_listening()
 
     @classmethod
     def attach(
@@ -80,7 +81,8 @@ class AgentSideConnection:
         router = _AgentRouter(agent, self._state)
         return self, router
 
-    async def _listen(self) -> None:
+    async def listen(self) -> None:
+        """Start listening for incoming messages."""
         await self._conn.main_loop()
 
     @param_model(schema.RequestPermissionRequest)
@@ -196,18 +198,18 @@ class AgentSideConnection:
         )
 
     async def ext_method(self, method: str, params: Any = None) -> Any:
-        await self._state.require(method)
-        return await self._conn.send_request(_extension_method(method), params)
+        self._state.require_initialized(method)
+        return await self._conn.send_request(f"_{method}", params)
 
     async def ext_notification(self, method: str, params: Any = None) -> None:
-        await self._state.require(method)
-        await self._conn.send_notification(_extension_method(method), params)
+        self._state.require_initialized(method)
+        await self._conn.send_notification(f"_{method}", params)
 
     async def close(self) -> None:
         await self._conn.close()
 
     async def _request(self, method: str, request: BaseModel) -> Any:
-        await self._state.require(method)
+        self._state.require_initialized(method)
         spec = CLIENT_REQUESTS_BY_METHOD[method]
         response = await self._conn.send_request(method, _dump(request))
         if response is None and spec.empty_response:
@@ -215,7 +217,7 @@ class AgentSideConnection:
         return spec.response.validate_python(response, context=WIRE_VALIDATION_CONTEXT)
 
     async def _notify(self, method: str, notification: BaseModel) -> None:
-        await self._state.require(method)
+        self._state.require_initialized(method)
         await self._conn.send_notification(method, _dump(notification))
 
     async def __aenter__(self) -> AgentSideConnection:
@@ -223,12 +225,6 @@ class AgentSideConnection:
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close()
-
-
-def _extension_method(method: str) -> str:
-    if not method.startswith("_"):
-        raise ValueError("ACP extension methods must start with '_'")
-    return method
 
 
 async def run_agent(
@@ -247,10 +243,10 @@ async def run_agent(
         agent,
         input_stream,
         output_stream,
-        _listening=False,
+        listening=False,
         **connection_kwargs,
     )
     try:
-        await connection._listen()
+        await connection.listen()
     finally:
         await asyncio.shield(connection.close())

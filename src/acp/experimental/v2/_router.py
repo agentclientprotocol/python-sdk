@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from acp.exceptions import RequestError
 from acp.utils import model_to_kwargs
@@ -11,8 +10,9 @@ from acp.utils import model_to_kwargs
 from ._methods import NotificationSpec, RequestSpec, protocol_specs
 from ._schema_base import WIRE_VALIDATION_CONTEXT
 
-ExtensionRequest = Callable[[str, Any], Awaitable[Any]]
-ExtensionNotification = Callable[[str, Any], Awaitable[None]]
+
+def _handler_kwargs(request: BaseModel) -> dict[str, Any]:
+    return {**(request.model_extra or {}), **model_to_kwargs(request, type(request))}
 
 
 class MethodRouter:
@@ -41,7 +41,7 @@ class MethodRouter:
         if handler is None:
             raise RequestError.method_not_found(spec.method)
         request = spec.request.validate_python({} if params is None else params, context=WIRE_VALIDATION_CONTEXT)
-        response = await handler(**model_to_kwargs(request, type(request)))
+        response = await handler(**_handler_kwargs(request))
         if response is None and spec.empty_response:
             response = {}
         if spec.adapt_result is not None:
@@ -58,7 +58,7 @@ class MethodRouter:
         if handler is None:
             return
         request = spec.params.validate_python({} if params is None else params, context=WIRE_VALIDATION_CONTEXT)
-        await handler(**model_to_kwargs(request, type(request)))
+        await handler(**_handler_kwargs(request))
 
     async def __call__(self, method: str, params: Any | None, is_notification: bool) -> Any:
         if method.startswith("_"):
@@ -81,4 +81,4 @@ class MethodRouter:
             if is_notification:
                 return None
             raise RequestError.method_not_found(method)
-        return await handler(method, params)
+        return await handler(method[1:], params)
