@@ -31,7 +31,6 @@ SIGNATURE_OPTIONAL_FIELDS: set[tuple[str, str]] = {
     ("LoadSessionRequest", "mcp_servers"),
     ("NewSessionRequest", "mcp_servers"),
 }
-SIGNATURE_TRAILING_FIELDS: set[tuple[str, str]] = {("ForkSessionRequest", "cursor_id")}
 
 
 class NodeTransformer(ast.NodeTransformer):
@@ -173,12 +172,7 @@ class NodeTransformer(ast.NodeTransformer):
             param_defaults = [
                 self._to_param_def(name, field) for name, field in model.model_fields.items() if name != "field_meta"
             ]
-            param_defaults.sort(
-                key=lambda parameter: (
-                    parameter[1] is not None,
-                    (self._current_model_name, parameter[0].arg) in SIGNATURE_TRAILING_FIELDS,
-                )
-            )
+            param_defaults.sort(key=lambda parameter: parameter[1] is not None)
         finally:
             self._current_model_name = None
         node.args.args[1:] = [param for param, _ in param_defaults]
