@@ -195,11 +195,11 @@ class AgentSideConnection:
             build_request(schema.AuthStatusUpdateNotification, {"state": state, "accounts": accounts}, kwargs),
         )
 
-    async def send_extension_request(self, method: str, params: Any = None) -> Any:
+    async def ext_method(self, method: str, params: Any = None) -> Any:
         await self._state.require(method)
         return await self._conn.send_request(_extension_method(method), params)
 
-    async def send_extension_notification(self, method: str, params: Any = None) -> None:
+    async def ext_notification(self, method: str, params: Any = None) -> None:
         await self._state.require(method)
         await self._conn.send_notification(_extension_method(method), params)
 
