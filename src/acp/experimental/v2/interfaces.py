@@ -91,6 +91,7 @@ class Agent(Protocol):
         self,
         session_id: str,
         cwd: str,
+        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
         mcp_servers: list[schema.HttpMcpServer | schema.AcpMcpServer | schema.StdioMcpServer | schema.OtherMcpServer]
         | None = None,
@@ -99,7 +100,6 @@ class Agent(Protocol):
             schema.InitialIdConfigOption | schema.InitialBooleanConfigOption | schema.OtherInitialConfigOption
         ]
         | None = None,
-        cursor_id: str | None = None,
         **kwargs: Any,
     ) -> schema.ForkSessionResponse: ...
 

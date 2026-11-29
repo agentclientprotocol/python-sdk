@@ -170,6 +170,7 @@ class ClientSideConnection:
         self,
         session_id: str,
         cwd: str,
+        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
         mcp_servers: list[schema.HttpMcpServer | schema.AcpMcpServer | schema.StdioMcpServer | schema.OtherMcpServer]
         | None = None,
@@ -178,7 +179,6 @@ class ClientSideConnection:
             schema.InitialIdConfigOption | schema.InitialBooleanConfigOption | schema.OtherInitialConfigOption
         ]
         | None = None,
-        cursor_id: str | None = None,
         **kwargs: Any,
     ) -> schema.ForkSessionResponse:
         return await self._request(

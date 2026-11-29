@@ -203,7 +203,7 @@ async def test_v2_runtime_initializes_and_routes_generated_models() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fork_session_preserves_positional_arguments_and_forwards_beta_fields() -> None:
+async def test_fork_session_forwards_schema_fields() -> None:
     class ForkAgent(Agent):
         async def fork_session(self, **kwargs: Any) -> v2.schema.ForkSessionResponse:
             request = v2.schema.ForkSessionRequest(**kwargs)
@@ -222,10 +222,10 @@ async def test_fork_session_preserves_positional_arguments_and_forwards_beta_fie
         response = await connection.fork_session(
             "original",
             "/workspace",
+            "cursor-1",
             ["/extra"],
             [],
             config_options=[v2.schema.InitialIdConfigOption(config_id="model", value="small")],
-            cursor_id="cursor-1",
         )
         assert response.session_id == "forked"
 
