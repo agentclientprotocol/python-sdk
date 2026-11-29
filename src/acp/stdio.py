@@ -121,17 +121,31 @@ async def _windows_stdio_streams(
 async def _posix_stdio_streams(
     loop: asyncio.AbstractEventLoop,
     limit: int | None = None,
-) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, aio_transports.ReadTransport]:
     # Reader from stdin
     reader = asyncio.StreamReader(limit=limit) if limit is not None else asyncio.StreamReader()
     reader_protocol = asyncio.StreamReaderProtocol(reader)
-    await loop.connect_read_pipe(lambda: reader_protocol, sys.stdin)
+    read_transport, _ = await loop.connect_read_pipe(lambda: reader_protocol, sys.stdin)
 
     # Writer to stdout with protocol providing _drain_helper
     write_protocol = _WritePipeProtocol()
-    transport, _ = await loop.connect_write_pipe(lambda: write_protocol, sys.stdout)
+    try:
+        transport, _ = await loop.connect_write_pipe(lambda: write_protocol, sys.stdout)
+    except BaseException:
+        read_transport.close()
+        raise
     writer = asyncio.StreamWriter(transport, write_protocol, None, loop)
-    return reader, writer
+    return reader, writer, read_transport
+
+
+async def _open_stdio_streams(
+    limit: int | None,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, aio_transports.ReadTransport | None]:
+    loop = asyncio.get_running_loop()
+    if platform.system() == "Windows":
+        reader, writer = await _windows_stdio_streams(loop, limit=limit)
+        return reader, writer, None
+    return await _posix_stdio_streams(loop, limit=limit)
 
 
 async def stdio_streams(limit: int | None = None) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -144,10 +158,31 @@ async def stdio_streams(limit: int | None = None) -> tuple[asyncio.StreamReader,
     Args:
         limit: Optional buffer limit for the stdin reader.
     """
-    loop = asyncio.get_running_loop()
-    if platform.system() == "Windows":
-        return await _windows_stdio_streams(loop, limit=limit)
-    return await _posix_stdio_streams(loop, limit=limit)
+    reader, writer, _ = await _open_stdio_streams(limit)
+    return reader, writer
+
+
+@asynccontextmanager
+async def _owned_stdio_streams(
+    limit: int,
+    *,
+    close_timeout: float = 2.0,
+) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
+    reader, writer, read_transport = await _open_stdio_streams(limit)
+    try:
+        yield reader, writer
+    finally:
+        if read_transport is not None:
+            read_transport.close()
+        writer.close()
+        try:
+            await asyncio.wait_for(asyncio.shield(writer.wait_closed()), timeout=close_timeout)
+        except asyncio.TimeoutError:
+            writer.transport.abort()
+            with contextlib.suppress(ConnectionError):
+                await asyncio.shield(writer.wait_closed())
+        except ConnectionError:
+            pass
 
 
 @asynccontextmanager

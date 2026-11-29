@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, cast
 
 from pydantic import BaseModel
@@ -220,17 +221,21 @@ class AgentProtocolRouter:
         stdio_buffer_limit_bytes: int = 50 * 1024 * 1024,
         **connection_kwargs: Any,
     ) -> None:
-        if input_stream is None and output_stream is None:
-            from acp.stdio import stdio_streams
+        from acp.stdio import _owned_stdio_streams
 
-            output_stream, input_stream = await stdio_streams(limit=stdio_buffer_limit_bytes)
-        connection = self._connect(
-            input_stream,
-            output_stream,
-            listening=False,
-            **connection_kwargs,
+        streams = (
+            _owned_stdio_streams(stdio_buffer_limit_bytes)
+            if input_stream is None and output_stream is None
+            else nullcontext((output_stream, input_stream))
         )
-        try:
-            await connection.listen()
-        finally:
-            await asyncio.shield(connection.close())
+        async with streams as (reader, writer):
+            connection = self._connect(
+                writer,
+                reader,
+                listening=False,
+                **connection_kwargs,
+            )
+            try:
+                await connection.listen()
+            finally:
+                await asyncio.shield(connection.close())
