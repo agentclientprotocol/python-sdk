@@ -21,7 +21,7 @@ pip install agent-client-protocol
 uv add agent-client-protocol
 ```
 
-For experimental Streamable HTTP and WebSocket transports, install the `http` extra (`pip install "agent-client-protocol[http]"`). Requires Python 3.10–3.15.
+For Streamable HTTP and WebSocket transports, install the `http` extra (`pip install "agent-client-protocol[http]"`). Requires Python 3.10–3.15.
 
 ## Quick example
 

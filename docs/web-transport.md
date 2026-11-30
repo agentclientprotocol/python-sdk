@@ -1,8 +1,6 @@
 # Web Transport
 
-> **Experimental.** Shipped under the optional `[http]` extra.
-
-Run ACP remotely over **Streamable HTTP** (`POST` requests + SSE `GET` streams + `DELETE` teardown) or **WebSocket** (full-duplex JSON-RPC text frames) using the same `Agent` and `Client` APIs.
+Run ACP remotely over **Streamable HTTP** (`POST` requests + SSE `GET` streams + `DELETE` teardown) or **WebSocket** (full-duplex JSON-RPC text frames) using the optional `[http]` extra and the same `Agent` and `Client` APIs.
 
 ## Installation
 
