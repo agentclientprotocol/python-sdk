@@ -12,26 +12,29 @@ pip install "agent-client-protocol[http]"
 
 ## Client usage
 
-Pass a Streamable HTTP or WebSocket transport into `connect_to_agent`:
+Pass either a Streamable HTTP or a WebSocket transport into `connect_to_agent`:
 
 ```python
 from acp import PROTOCOL_VERSION, connect_to_agent
 from acp.http import create_http_stream
-from acp.ws import create_websocket_stream
 
-# Streamable HTTP
 transport = create_http_stream("http://localhost:8000/acp")
 conn = connect_to_agent(my_client, transport)
-
-# WebSocket
-transport = await create_websocket_stream("ws://localhost:8000/acp")
-conn = connect_to_agent(my_client, transport)
-
 await conn.initialize(protocol_version=PROTOCOL_VERSION)
 session = await conn.new_session(cwd="/tmp", mcp_servers=[])
 await conn.prompt(session_id=session.session_id, prompt=[...])
 await conn.close()
 await transport.close()
+```
+
+Or connect over WebSocket:
+
+```python
+from acp import connect_to_agent
+from acp.ws import create_websocket_stream
+
+transport = await create_websocket_stream("ws://localhost:8000/acp")
+conn = connect_to_agent(my_client, transport)
 ```
 
 Both transports also support `load_session()` and `resume_session()` when advertised by the agent, streaming replay updates over the connection channel before switching to live session traffic.

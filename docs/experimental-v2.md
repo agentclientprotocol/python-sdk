@@ -51,6 +51,11 @@ class MyAgent(v2.Agent):
     async def new_session(self, cwd: str, **kwargs: Any) -> v2.schema.NewSessionResponse:
         return v2.schema.NewSessionResponse(session_id="session-1")
 
+    async def prompt(
+        self, session_id: str, prompt: list[v2.schema.ContentBlock], **kwargs: Any
+    ) -> v2.schema.PromptResponse:
+        return v2.schema.PromptResponse(message_id="msg-1")
+
 
 await v2.run_agent(MyAgent())
 ```
@@ -84,6 +89,6 @@ The router calls each version's factory and `on_connect` at most once per connec
 
 ## Extensions, cancellation, and MCP-over-ACP
 
-- Call `ext_method("_vendor/method", ...)` and `ext_notification("_vendor/event", ...)` on connections, and implement `ext_method`, `ext_notification`, or `on_connect` on `v2.Agent` / `v2.Client` for vendor extensions and connection setup.
+- Call `ext_method("vendor/method", ...)` and `ext_notification("vendor/event", ...)` on connections, and implement `ext_method`, `ext_notification`, or `on_connect` on `v2.Agent` / `v2.Client` for vendor extensions and connection setup (the SDK prepends and strips the wire `_` prefix, matching v1).
 - `$/cancel_request` cancels running handler tasks and outgoing requests automatically; use `cancel_session(session_id=...)` for active session work.
 - [Stateless MCP-over-ACP](protocol-features.md#stateless-mcp-over-acp) uses `v2.schema.McpResultResponse`, `McpErrorResponse`, and `MessageMcpResponse` when the agent advertises `capabilities.session.mcp.acp = {}`.
