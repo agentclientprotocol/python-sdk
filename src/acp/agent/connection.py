@@ -100,14 +100,16 @@ class AgentSideConnection:
         if isinstance(input_stream, Transport):
             if output_stream is not None:
                 raise TypeError(_AGENT_CONNECTION_ERROR)
-            self._conn = Connection(handler, input_stream, listening=listening, **connection_kwargs)
+            self._conn = Connection(handler, input_stream, listening=False, **connection_kwargs)
         else:
             if not isinstance(input_stream, asyncio.StreamWriter) or not isinstance(
                 output_stream, asyncio.StreamReader
             ):
                 raise TypeError(_AGENT_CONNECTION_ERROR)
-            self._conn = Connection(handler, input_stream, output_stream, listening=listening, **connection_kwargs)
+            self._conn = Connection(handler, input_stream, output_stream, listening=False, **connection_kwargs)
         self._notify_connected(agent)
+        if listening:
+            self._conn.start_listening()
 
     @classmethod
     def attach(

@@ -8,6 +8,7 @@ import pytest
 import acp
 from acp._transport import memory_transport_pair
 from acp.connection import Connection, StreamDirection, StreamEvent
+from acp.exceptions import RequestError
 from acp.experimental import AgentProtocolRouter, v2
 from acp.experimental.v2.meta import AGENT_METHODS
 
@@ -200,6 +201,169 @@ async def test_agent_protocol_router_normalizes_v2_initialize_for_v1() -> None:
     finally:
         await client_connection.close()
         await agent_connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offered_version", [2, 3])
+async def test_agent_protocol_router_allows_downgrade_and_rejects_upgrade(offered_version: int) -> None:
+    created_v1: list[V1Agent] = []
+    created_v2: list[RoutedV2Agent] = []
+
+    def create_v1(connection: Any) -> Any:
+        agent = V1Agent()
+        created_v1.append(agent)
+        return agent
+
+    def create_v2(connection: v2.AgentSideConnection) -> V2Agent:
+        agent = RoutedV2Agent(connection)
+        created_v2.append(agent)
+        return agent
+
+    async def ignore_incoming(method: str, params: Any, is_notification: bool) -> None:
+        pass
+
+    peer_transport, agent_transport = memory_transport_pair()
+    router = AgentProtocolRouter(v1=create_v1, v2=create_v2)
+    v2_params = v2_initialize().model_dump(mode="json", by_alias=True)
+    async with router.connect(agent_transport), Connection(ignore_incoming, peer_transport) as peer:
+        response = await asyncio.wait_for(
+            peer.send_request("initialize", {**v2_params, "protocolVersion": offered_version}), timeout=2
+        )
+        assert response["protocolVersion"] == 2
+        response = await asyncio.wait_for(peer.send_request("initialize", v2_params), timeout=2)
+        assert response["protocolVersion"] == 2
+        response = await asyncio.wait_for(peer.send_request("initialize", {"protocolVersion": 1}), timeout=2)
+        assert response["protocolVersion"] == 1
+        with pytest.raises(RequestError, check=lambda error: error.code == -32600):
+            await created_v2[0].connection.ext_notification("vendor/event")
+        with pytest.raises(RequestError, check=lambda error: error.code == -32600):
+            await asyncio.wait_for(created_v2[0].connection.ext_method("vendor/do"), timeout=2)
+        with pytest.raises(RequestError, check=lambda error: error.code == -32600):
+            await asyncio.wait_for(peer.send_request("initialize", v2_params), timeout=2)
+
+    assert [agent.initialize_calls for agent in created_v1] == [1]
+    assert [agent.initialize_calls for agent in created_v2] == [2]
+
+
+@pytest.mark.asyncio
+async def test_agent_protocol_router_reuses_v2_agent_after_failed_initialize() -> None:
+    class RetryingAgent(V2Agent):
+        def __init__(self) -> None:
+            super().__init__()
+            self.connect_calls = 0
+
+        def on_connect(self, connection: v2.AgentSideConnection) -> None:
+            self.connect_calls += 1
+
+        async def initialize(
+            self, protocol_version: int, info: v2.schema.Implementation, **kwargs: Any
+        ) -> v2.schema.InitializeResponse:
+            response = await super().initialize(protocol_version, info, **kwargs)
+            if self.initialize_calls == 1:
+                raise RequestError.invalid_params()
+            return response
+
+    created: list[RetryingAgent] = []
+
+    def create_agent(connection: v2.AgentSideConnection) -> RetryingAgent:
+        agent = RetryingAgent()
+        created.append(agent)
+        return agent
+
+    peer_transport, agent_transport = memory_transport_pair()
+    router = AgentProtocolRouter(v2=create_agent)
+    request = v2_initialize()
+    async with router.connect(agent_transport), v2.ClientSideConnection(Client(), peer_transport) as peer:
+        with pytest.raises(RequestError, check=lambda error: error.code == -32602):
+            await asyncio.wait_for(peer.initialize(request.protocol_version, request.info), timeout=2)
+        response = await asyncio.wait_for(peer.initialize(request.protocol_version, request.info), timeout=2)
+        assert response.protocol_version == v2.PROTOCOL_VERSION
+
+    assert [(agent.connect_calls, agent.initialize_calls) for agent in created] == [(1, 2)]
+
+
+@pytest.mark.asyncio
+async def test_agent_protocol_router_keeps_v2_active_after_failed_downgrade() -> None:
+    class RejectingAgent(V1Agent):
+        async def initialize(
+            self,
+            protocol_version: int,
+            client_capabilities: acp.schema.ClientCapabilities | None = None,
+            client_info: acp.schema.Implementation | None = None,
+            **kwargs: Any,
+        ) -> acp.InitializeResponse:
+            raise RequestError.invalid_params()
+
+    created: list[RoutedV2Agent] = []
+
+    def create_agent(connection: v2.AgentSideConnection) -> RoutedV2Agent:
+        agent = RoutedV2Agent(connection)
+        created.append(agent)
+        return agent
+
+    async def echo(method: str, params: Any, is_notification: bool) -> Any:
+        return params
+
+    peer_transport, agent_transport = memory_transport_pair()
+    router = AgentProtocolRouter(v1=lambda _: RejectingAgent(), v2=create_agent)
+    params = v2_initialize().model_dump(mode="json", by_alias=True)
+    async with router.connect(agent_transport), Connection(echo, peer_transport) as peer:
+        await asyncio.wait_for(peer.send_request("initialize", params), timeout=2)
+        with pytest.raises(RequestError, check=lambda error: error.code == -32602):
+            await asyncio.wait_for(peer.send_request("initialize", {"protocolVersion": 1}), timeout=2)
+        result = await asyncio.wait_for(created[0].connection.ext_method("vendor/echo", {"x": 1}), timeout=2)
+        assert result == {"x": 1}
+        response = await asyncio.wait_for(
+            peer.send_request("session/prompt", {"sessionId": "s", "prompt": [{"type": "text", "text": "hi"}]}),
+            timeout=2,
+        )
+        assert response["messageId"] == "user-message-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_router", [False, True])
+async def test_non_initialize_messages_are_guarded_while_first_initialize_is_pending(via_router: bool) -> None:
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    notifications = []
+
+    class PendingAgent(V2Agent):
+        async def initialize(
+            self, protocol_version: int, info: v2.schema.Implementation, **kwargs: Any
+        ) -> v2.schema.InitializeResponse:
+            started.set()
+            await finish.wait()
+            return await super().initialize(protocol_version, info, **kwargs)
+
+        async def ext_notification(self, method: str, params: Any) -> None:
+            notifications.append(method)
+
+    peer, agent_transport = memory_transport_pair()
+    agent = PendingAgent()
+    connection = (
+        AgentProtocolRouter(v2=lambda _: agent).connect(agent_transport)
+        if via_router
+        else v2.AgentSideConnection(agent, agent_transport)
+    )
+    async with connection:
+        await peer.send({"jsonrpc": "2.0", "method": "_vendor/before"})
+        await peer.send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": v2_initialize().model_dump(mode="json", by_alias=True),
+        })
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await peer.send({"jsonrpc": "2.0", "method": "_vendor/pending"})
+        await peer.send({"jsonrpc": "2.0", "id": 2, "method": "_vendor/do"})
+        response = await asyncio.wait_for(peer.receive(), timeout=2)
+        assert response["id"] == 2
+        assert response["error"]["code"] == -32600
+        finish.set()
+        response = await asyncio.wait_for(peer.receive(), timeout=2)
+        assert response["id"] == 1
+        assert response["result"]["protocolVersion"] == v2.PROTOCOL_VERSION
+        assert notifications == []
 
 
 @pytest.mark.asyncio

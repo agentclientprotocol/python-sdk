@@ -81,14 +81,19 @@ class Connection:
             sender = MessageSender(cast("asyncio.StreamWriter", writer))
             self._transport = NdjsonTransport(reader, sender, receive_timeout=receive_timeout)
         self._observers: list[StreamObserver] = list(observers or [])
+        self._recv_task: asyncio.Task[Any] | None = None
         if listening:
-            self._recv_task = self._tasks.create(
-                self._receive_loop(),
-                name="acp.Connection.receive",
-                on_error=self._on_receive_error,
-            )
-        else:
-            self._recv_task = None
+            self.start_listening()
+
+    def start_listening(self) -> None:
+        """Start the background receive loop."""
+        if self._recv_task is not None:
+            return
+        self._recv_task = self._tasks.create(
+            self._receive_loop(),
+            name="acp.Connection.receive",
+            on_error=self._on_receive_error,
+        )
 
     async def close(self) -> None:
         """Stop receiving and cancel other in-flight tasks.
@@ -106,6 +111,9 @@ class Connection:
             await self._tasks.shutdown()
 
     async def main_loop(self) -> None:
+        if self._recv_task is not None:
+            await self._recv_task
+            return
         try:
             await self._receive_loop()
         except Exception as exc:

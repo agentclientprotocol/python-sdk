@@ -143,6 +143,7 @@ class ClientSideConnection:
         output_stream: Any = None,
         *,
         use_unstable_protocol: bool = False,
+        listening: bool = True,
         **connection_kwargs: Any,
     ) -> None:
         client = to_client(self) if callable(to_client) else to_client
@@ -151,15 +152,17 @@ class ClientSideConnection:
         if isinstance(input_stream, Transport):
             if output_stream is not None:
                 raise TypeError(_CLIENT_CONNECTION_ERROR)
-            self._conn = Connection(handler, input_stream, **connection_kwargs)
+            self._conn = Connection(handler, input_stream, listening=False, **connection_kwargs)
         else:
             if not isinstance(input_stream, asyncio.StreamWriter) or not isinstance(
                 output_stream, asyncio.StreamReader
             ):
                 raise TypeError(_CLIENT_CONNECTION_ERROR)
-            self._conn = Connection(handler, input_stream, output_stream, **connection_kwargs)
+            self._conn = Connection(handler, input_stream, output_stream, listening=False, **connection_kwargs)
         if on_connect := getattr(client, "on_connect", None):
             on_connect(self)
+        if listening:
+            self._conn.start_listening()
 
     @param_model(InitializeRequest)
     async def initialize(

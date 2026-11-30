@@ -981,6 +981,24 @@ async def _response_handler(method: str, params: Any, is_notification: bool) -> 
     return None
 
 
+@pytest.mark.asyncio
+async def test_listening_can_be_started_again_and_awaited(server) -> None:
+    async with Connection(_response_handler, server.client_writer, server.client_reader) as conn:
+        conn.start_listening()
+        listener = asyncio.create_task(conn.main_loop())
+        tasks: list[asyncio.Task[Any]] = []
+        try:
+            tasks, frames = await _start_response_requests(conn, server.server_reader)
+            assert not listener.done()
+            for frame in frames:
+                await _send_responses(server.server_writer, {"jsonrpc": "2.0", "id": frame["id"], "result": "ok"})
+            assert await asyncio.wait_for(asyncio.gather(*tasks), timeout=1) == ["ok", "ok"]
+            await conn.close()
+            await asyncio.wait_for(listener, timeout=1)
+        finally:
+            await _cleanup_response_requests(conn, tasks, listener)
+
+
 async def _start_response_requests(
     conn: Connection, peer: asyncio.StreamReader
 ) -> tuple[list[asyncio.Task[Any]], list[dict[str, Any]]]:

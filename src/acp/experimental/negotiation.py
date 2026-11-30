@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel
 
@@ -66,6 +66,7 @@ class _AgentNegotiationHandler:
         self._v1_agent = v1_agent
         self._v2_agent = v2_agent
         self._connection: Connection | None = None
+        self._candidates: dict[int, tuple[V1AgentSideConnection | V2AgentSideConnection, MethodHandler]] = {}
         self._selected: MethodHandler | None = None
         self._selected_version: int | None = None
         self._locked = False
@@ -75,38 +76,30 @@ class _AgentNegotiationHandler:
         self._connection = connection
 
     async def __call__(self, method: str, params: Any | None, is_notification: bool) -> Any:
+        is_initialize = not is_notification and method == V2_AGENT_METHODS["initialize"]
+        if self._selected is None and not is_initialize:
+            if is_notification:
+                return None
+            raise RequestError.invalid_request({"details": "The first ACP request must be initialize"})
+
         async with self._lock:
-            if not is_notification and method == V2_AGENT_METHODS["initialize"]:
+            if is_initialize:
                 if self._locked:
-                    raise RequestError.invalid_request({"details": "ACP connections may only be initialized once"})
+                    raise RequestError.invalid_request({
+                        "details": "ACP connections cannot initialize after another request"
+                    })
                 return await self._initialize(method, params)
-            handler = self._selected
-            if handler is None:
-                raise RequestError.invalid_request({"details": "The first ACP request must be initialize"})
+            handler = cast("MethodHandler", self._selected)
             if not is_notification:
                 self._locked = True
         return await handler(method, params, is_notification)
 
     async def _initialize(self, method: str, params: Any) -> Any:
         requested = read_protocol_version(params)
-        connection = self._connection
-        if connection is None:
-            raise RuntimeError("Protocol router is not connected")
-
         if self._v2_agent is not None and requested >= v2.PROTOCOL_VERSION:
             selected = v2.PROTOCOL_VERSION
-            handler = (
-                self._selected
-                if self._selected is not None and self._selected_version == selected
-                else V2AgentSideConnection.attach(self._v2_agent, connection)[1]
-            )
         elif self._v1_agent is not None and requested >= v1_meta.PROTOCOL_VERSION:
             selected = v1_meta.PROTOCOL_VERSION
-            handler = (
-                self._selected
-                if self._selected is not None and self._selected_version == selected
-                else V1AgentSideConnection.attach(self._v1_agent, connection)[1]
-            )
         else:
             supported = [
                 version
@@ -117,6 +110,12 @@ class _AgentNegotiationHandler:
                 if implementation is not None
             ]
             raise RequestError.unsupported_protocol_version(requested, supported)
+
+        if self._selected_version is not None and selected > self._selected_version:
+            raise RequestError.invalid_request({
+                "details": f"ACP connection already negotiated protocol {self._selected_version}"
+            })
+        handler = self._candidate_handler(selected)
         if selected == v1_meta.PROTOCOL_VERSION:
             params = _normalize_v1_initialize(params, requested)
         response = await handler(method, params, False)
@@ -129,20 +128,38 @@ class _AgentNegotiationHandler:
             raise RequestError.invalid_request({
                 "details": f"initialize response selected protocol {parsed_version}, expected {selected}"
             })
+        if selected == v1_meta.PROTOCOL_VERSION:
+            previous = self._candidates.get(v2.PROTOCOL_VERSION)
+            if previous is not None and isinstance(previous[0], V2AgentSideConnection):
+                previous[0]._state.fail(RequestError.invalid_request({"details": "ACP v2 is no longer active"}))
         self._selected = handler
         self._selected_version = selected
         return response
+
+    def _candidate_handler(self, version: int) -> MethodHandler:
+        candidate = self._candidates.get(version)
+        if candidate is not None:
+            return candidate[1]
+
+        connection = self._connection
+        if connection is None:
+            raise RuntimeError("Protocol router is not connected")
+        if version == v2.PROTOCOL_VERSION and self._v2_agent is not None:
+            candidate = V2AgentSideConnection.attach(self._v2_agent, connection)
+        elif self._v1_agent is not None:
+            candidate = V1AgentSideConnection.attach(self._v1_agent, connection)
+        else:
+            raise RuntimeError("No agent factory configured for selected protocol")
+        self._candidates[version] = candidate
+        return candidate[1]
 
 
 class AgentProtocolConnection:
     def __init__(self, connection: Connection) -> None:
         self._connection = connection
 
-    async def _listen(self) -> None:
-        await self._connection.main_loop()
-
     async def listen(self) -> None:
-        await self._listen()
+        await self._connection.main_loop()
 
     async def close(self) -> None:
         await self._connection.close()
@@ -155,7 +172,7 @@ class AgentProtocolConnection:
 
 
 class AgentProtocolRouter:
-    """Select one strict agent runtime from the first initialize request."""
+    """Select an agent runtime through protocol version negotiation."""
 
     def __init__(
         self,
@@ -214,6 +231,6 @@ class AgentProtocolRouter:
             **connection_kwargs,
         )
         try:
-            await connection._listen()
+            await connection.listen()
         finally:
             await asyncio.shield(connection.close())
