@@ -56,6 +56,7 @@ await v2.run_agent(MyAgent())
 ```
 
 V2 connections require a successful `initialize` handshake before other methods and validate requests and responses strictly.
+If the agent rejects `initialize`, the client can retry on the same connection. A rejected repeat leaves the previous successful initialization in effect.
 
 ## Key v2 behaviors
 
@@ -79,7 +80,7 @@ router = AgentProtocolRouter(
 await router.run()
 ```
 
-Each connection invokes the selected factory once and runs strictly under the negotiated protocol version.
+The router calls each version's factory and `on_connect` at most once per connection. Before sending another request, the client can repeat `initialize` with the selected version or downgrade to a lower supported version. The router switches protocol versions after a successful downgrade.
 
 ## Extensions, cancellation, and MCP-over-ACP
 

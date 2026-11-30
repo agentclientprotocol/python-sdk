@@ -8,6 +8,7 @@ from typing import Any, Literal, cast
 from pydantic import AnyUrl, BaseModel
 
 from acp.connection import Connection, MethodHandler
+from acp.exceptions import RequestError
 from acp.utils import param_model
 
 from . import schema
@@ -36,6 +37,10 @@ class _AgentRouter:
     async def __call__(self, method: str, params: Any | None, is_notification: bool) -> Any:
         if not is_notification and method == self._initialize.method:
             return await self._state.initialize_agent(params, partial(self._router.handle_request, self._initialize))
+        if not self._state._initialized_once:
+            if is_notification:
+                return None
+            raise RequestError.invalid_request({"details": "The first ACP request must be initialize"})
         await self._state.require(method, lock=not is_notification)
         return await self._router(method, params, is_notification)
 
@@ -198,18 +203,22 @@ class AgentSideConnection:
         )
 
     async def ext_method(self, method: str, params: Any = None) -> Any:
-        self._state.require_initialized(method)
+        self._require_initialized(method)
         return await self._conn.send_request(f"_{method}", params)
 
     async def ext_notification(self, method: str, params: Any = None) -> None:
-        self._state.require_initialized(method)
+        self._require_initialized(method)
         await self._conn.send_notification(f"_{method}", params)
 
     async def close(self) -> None:
         await self._conn.close()
 
+    def _require_initialized(self, method: str) -> None:
+        if not self._state._initialized_once or self._state.phase == "failed":
+            raise RequestError.invalid_request({"details": f"ACP v2 connection must be initialized before {method!r}"})
+
     async def _request(self, method: str, request: BaseModel) -> Any:
-        self._state.require_initialized(method)
+        self._require_initialized(method)
         spec = CLIENT_REQUESTS_BY_METHOD[method]
         response = await self._conn.send_request(method, _dump(request))
         if response is None and spec.empty_response:
@@ -217,7 +226,7 @@ class AgentSideConnection:
         return spec.response.validate_python(response, context=WIRE_VALIDATION_CONTEXT)
 
     async def _notify(self, method: str, notification: BaseModel) -> None:
-        self._state.require_initialized(method)
+        self._require_initialized(method)
         await self._conn.send_notification(method, _dump(notification))
 
     async def __aenter__(self) -> AgentSideConnection:

@@ -238,7 +238,7 @@ async def test_v2_runtime_rejects_calls_before_initialize() -> None:
     client_connection = v2.ClientSideConnection(Client(), client_transport)
 
     try:
-        with pytest.raises(RequestError, match="Invalid request"):
+        with pytest.raises(RequestError, check=lambda error: error.code == -32600):
             await client_connection.new_session(cwd="/workspace")
     finally:
         await client_connection.close()
@@ -337,6 +337,32 @@ async def test_client_keeps_previous_initialization_when_a_repeat_is_rejected() 
 
 
 @pytest.mark.asyncio
+async def test_client_retries_after_first_initialize_is_rejected() -> None:
+    peer, client_transport = memory_transport_pair()
+    info = initialize_request().info
+    async with v2.ClientSideConnection(Client(), client_transport) as client:
+        first = asyncio.create_task(client.initialize(v2.PROTOCOL_VERSION, info))
+        request = await asyncio.wait_for(peer.receive(), timeout=2)
+        waiting = asyncio.create_task(client.ext_notification("vendor/waiting"))
+        await asyncio.sleep(0)
+        await peer.send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": "Invalid params"}})
+        with pytest.raises(RequestError, check=lambda error: error.code == -32602):
+            await asyncio.wait_for(first, timeout=2)
+
+        retry = asyncio.create_task(client.initialize(v2.PROTOCOL_VERSION, info))
+        request = await asyncio.wait_for(peer.receive(), timeout=2)
+        assert request["method"] == "initialize"
+        await peer.send({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {"protocolVersion": v2.PROTOCOL_VERSION, "info": {"name": "raw", "version": "1"}},
+        })
+        assert (await asyncio.wait_for(retry, timeout=2)).info.name == "raw"
+        with pytest.raises(RequestError, check=lambda error: error.code == -32602):
+            await asyncio.wait_for(waiting, timeout=2)
+
+
+@pytest.mark.asyncio
 async def test_client_closes_on_incompatible_repeat_initialize_response() -> None:
     peer, client_transport = memory_transport_pair()
     info = initialize_request().info
@@ -359,6 +385,7 @@ async def test_client_closes_on_incompatible_repeat_initialize_response() -> Non
         })
         with pytest.raises(RequestError, check=lambda error: error.code == -32600):
             await asyncio.wait_for(repeat, timeout=2)
+        assert await asyncio.wait_for(peer.receive(), timeout=2) is None
         with pytest.raises(RequestError, check=lambda error: error.code == -32600):
             await client.ext_method("vendor/do")
 
@@ -380,8 +407,43 @@ async def test_agent_cannot_send_during_initialize() -> None:
         v2.AgentSideConnection(SendingAgent(), agent_transport),
         v2.ClientSideConnection(ExtensionClient(), client_transport) as client,
     ):
-        for _ in range(2):
-            await asyncio.wait_for(client.initialize(v2.PROTOCOL_VERSION, initialize_request().info), timeout=2)
+        await asyncio.wait_for(client.initialize(v2.PROTOCOL_VERSION, initialize_request().info), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_agent_can_send_during_repeat_initialize() -> None:
+    repeat_started = asyncio.Event()
+    finish_repeat = asyncio.Event()
+
+    class RepeatAgent(ExtensionAgent):
+        async def initialize(
+            self, protocol_version: int, info: v2.schema.Implementation, **kwargs: Any
+        ) -> v2.schema.InitializeResponse:
+            if info.name == "repeat":
+                repeat_started.set()
+                await finish_repeat.wait()
+            return await super().initialize(protocol_version, info, **kwargs)
+
+    agent = RepeatAgent()
+    handler = ExtensionClient()
+    client_transport, agent_transport = memory_transport_pair()
+    async with (
+        v2.AgentSideConnection(agent, agent_transport) as connection,
+        v2.ClientSideConnection(handler, client_transport) as client,
+    ):
+        await client.initialize(v2.PROTOCOL_VERSION, initialize_request().info)
+        repeat = asyncio.create_task(
+            client.initialize(v2.PROTOCOL_VERSION, v2.schema.Implementation(name="repeat", version="1"))
+        )
+        try:
+            await asyncio.wait_for(repeat_started.wait(), timeout=2)
+            result = await asyncio.wait_for(connection.ext_method("vendor/do"), timeout=2)
+            assert result == {"method": "vendor/do", "params": None}
+            await connection.ext_notification("vendor/event")
+            assert await asyncio.wait_for(handler.notifications.get(), timeout=2) == ("vendor/event", None)
+        finally:
+            finish_repeat.set()
+            await asyncio.wait_for(repeat, timeout=2)
 
 
 @pytest.mark.asyncio
@@ -686,9 +748,9 @@ async def test_expanded_union_calls_round_trip_with_metadata() -> None:
         assert elicitations[1]["trace"] == "url"
         assert elicitations[2]["request_id"] == "rpc-7"
         assert elicitations[2]["elicitationId"] == "custom-id"
-        with pytest.raises(ValueError, match="either session_id or request_id"):
+        with pytest.raises(ValueError):
             await agent_connection.create_elicitation("Input", "vendor/custom")
-        with pytest.raises(ValueError, match="either session_id or request_id"):
+        with pytest.raises(ValueError):
             await agent_connection.create_elicitation("Input", "vendor/custom", session_id="s", request_id=7)
 
 

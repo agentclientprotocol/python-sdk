@@ -110,6 +110,61 @@ async def test_v2_route_validation_and_empty_responses_remain_strict() -> None:
 
 
 @pytest.mark.asyncio
+async def test_handler_with_kwargs_receives_extra_fields() -> None:
+    class Agent(_Agent):
+        async def set_config_option(self, config_id, session_id, value, *, type, **kwargs):  # noqa: A002
+            assert config_id == "option"
+            assert kwargs == {"vendor": {"enabled": True}, "trace": "metadata"}
+            return {"configOptions": []}
+
+    async with _agent_peer(Agent()) as peer:
+        params = {
+            "configId": "option",
+            "config_id": "extra",
+            "sessionId": "s",
+            "type": "vendor/number",
+            "value": 10,
+            "vendor": {"enabled": True},
+            "trace": "extra",
+            "_meta": {"trace": "metadata"},
+        }
+        result = await asyncio.wait_for(peer.send_request("session/set_config_option", params), timeout=2)
+        assert result == {"configOptions": []}
+
+
+@pytest.mark.asyncio
+async def test_handler_without_kwargs_receives_only_matching_extra_fields() -> None:
+    class Agent(_Agent):
+        async def set_config_option(
+            self,
+            positional="default",
+            /,
+            *,
+            config_id,
+            session_id,
+            value,
+            type,  # noqa: A002
+            vendor,
+        ):
+            assert positional == "default"
+            assert vendor == "accepted"
+            return {"configOptions": []}
+
+    async with _agent_peer(Agent()) as peer:
+        params = {
+            "configId": "option",
+            "sessionId": "s",
+            "type": "vendor/number",
+            "value": 10,
+            "unknown": True,
+            "positional": "ignored",
+            "vendor": "accepted",
+        }
+        result = await asyncio.wait_for(peer.send_request("session/set_config_option", params), timeout=2)
+        assert result == {"configOptions": []}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tag", "value"),
     [("id", "fast"), ("boolean", True), ("vendor/number", 10)],

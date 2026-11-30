@@ -27,7 +27,9 @@ class _ClientRouter:
         self._state = state
 
     async def __call__(self, method: str, params: Any | None, is_notification: bool) -> Any:
-        await self._state.require(method)
+        # Agent callbacks can use the previous initialization while a repeat is pending.
+        if self._state.phase != "initializing" or not self._state._initialized_once:
+            await self._state.require(method)
         return await self._router(method, params, is_notification)
 
 
@@ -64,15 +66,11 @@ class ClientSideConnection:
             {"protocol_version": protocol_version, "info": info, "capabilities": capabilities},
             kwargs,
         )
-        was_initialized = self._state.begin(request)
+        self._state.begin(request)
         try:
             response = await self._conn.send_request(AGENT_METHODS["initialize"], _dump(request))
         except RequestError as error:
-            if was_initialized:
-                self._state.mark_initialized()
-            else:
-                self._state.fail(error)
-                await self._conn.close()
+            self._state.reject(error)
             raise
         except BaseException as error:
             self._state.fail(error)
