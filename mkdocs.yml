@@ -8,18 +8,21 @@ repo_name: agentclientprotocol/python-sdk
 copyright: Maintained by <a href="https://github.com/psiace">psiace</a>.
 
 nav:
-  - Overview: index.md
+  - Home: index.md
   - Quickstart: quickstart.md
   - Guides:
       - Protocol Features (v1): protocol-features.md
-      - Web Transport (HTTP & WebSocket): web-transport.md
-      - Experimental Protocol v2: experimental-v2.md
+      - Web Transport: web-transport.md
+      - Protocol v2 (Preview): experimental-v2.md
       - Contrib Utilities: contrib.md
-  - Ecosystem & Quality:
+  - Reference:
+      - API Reference: api-reference.md
+  - Project:
       - Use Cases: use-cases.md
       - Testing & Conformance: testing.md
       - Releasing: releasing.md
   - Migration Guides:
+      - 1.x Migration Guide: migration-guide-1.x.md
       - 0.11 Migration Guide: migration-guide-0.11.md
       - 0.8 Migration Guide: migration-guide-0.8.md
       - 0.7 Migration Guide: migration-guide-0.7.md
@@ -28,7 +31,12 @@ plugins:
   - mkdocstrings:
       handlers:
         python:
-          paths: ["src/acp"]
+          paths: ["src"]
+          options:
+            show_root_heading: true
+            show_source: false
+            members_order: source
+            filters: ["!^_"]
 theme:
   name: material
   feature:

@@ -1,6 +1,6 @@
 # Quickstart
 
-Launch a streaming ACP agent and connect a client in a few minutes (requires Python 3.10–3.15).
+Launch a streaming ACP agent and drive it from an editor or Python process in a few minutes (requires Python 3.10–3.15).
 
 ## 1. Install
 
@@ -10,7 +10,7 @@ pip install agent-client-protocol
 uv add agent-client-protocol
 ```
 
-## 2. Run the echo agent and connect a client
+## 2. Connect the echo agent to a client
 
 `examples/echo_agent.py` is a runnable stdio agent that streams incoming prompt text back as `session/update` notifications:
 
@@ -34,7 +34,7 @@ Point any stdio ACP client (such as Zed, Toad, Lody, or T3 Code) at that command
 
 ## 3. Drive an agent from Python
 
-Use `spawn_agent_process` to start an agent subprocess, exchange JSON-RPC messages over stdio, and close both cleanly on exit:
+Use `spawn_agent_process` to start an agent subprocess over stdio, run a prompt turn, and close both sides cleanly when the context exits:
 
 ```python
 import asyncio
@@ -43,12 +43,14 @@ from pathlib import Path
 from typing import Any
 
 from acp import PROTOCOL_VERSION, Client, spawn_agent_process
-from acp.schema import TextContentBlock
+from acp.schema import DeniedOutcome, RequestPermissionResponse, TextContentBlock
 
 
 class SimpleClient(Client):
-    async def request_permission(self, session_id: str, tool_call: Any, options: list[Any], **kwargs: Any) -> Any:
-        return {"outcome": {"outcome": "cancelled"}}
+    async def request_permission(
+        self, session_id: str, tool_call: Any, options: list[Any], **kwargs: Any
+    ) -> RequestPermissionResponse:
+        return RequestPermissionResponse(outcome=DeniedOutcome())
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         print("update:", session_id, update)
@@ -67,9 +69,9 @@ asyncio.run(main())
 
 `spawn_client_process` provides the matching helper when an agent spawns a client subprocess.
 
-## 4. Write your own agent
+## 4. Stream tool calls and replies from your own agent
 
-Subclass `acp.Agent`, implement the methods your agent supports, and start serving with `acp.run_agent()`:
+Subclass `acp.Agent`, implement the methods you support, and serve over stdio with `acp.run_agent()`. Generated models populate discriminator fields (`type`, `sessionUpdate`) automatically, and extra keyword arguments serialize into JSON-RPC `_meta`:
 
 ```python
 import asyncio
@@ -78,10 +80,10 @@ from uuid import uuid4
 
 from acp import PROTOCOL_VERSION, Agent, InitializeResponse, NewSessionResponse, PromptResponse, run_agent
 from acp.interfaces import Client
-from acp.schema import AgentMessageChunk, TextContentBlock
+from acp.schema import AgentMessageChunk, TextContentBlock, ToolCallProgress, ToolCallStart
 
 
-class MyAgent(Agent):
+class StatusAgent(Agent):
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
 
@@ -94,18 +96,24 @@ class MyAgent(Agent):
     async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
         await self._conn.session_update(
             session_id=session_id,
-            update=AgentMessageChunk(content=TextContentBlock(text="Hello!")),
+            update=ToolCallStart(tool_call_id="call-1", title="Inspect workspace", kind="read", status="in_progress"),
+        )
+        await self._conn.session_update(
+            session_id=session_id,
+            update=ToolCallProgress(tool_call_id="call-1", status="completed"),
+        )
+        await self._conn.session_update(
+            session_id=session_id,
+            update=AgentMessageChunk(content=TextContentBlock(text="Workspace check complete.")),
         )
         return PromptResponse(stop_reason="end_turn")
 
 
 if __name__ == "__main__":
-    asyncio.run(run_agent(MyAgent()))
+    asyncio.run(run_agent(StatusAgent()))
 ```
-
-Generated schema models populate discriminator fields (`type`, `sessionUpdate`) automatically, so models like `AgentMessageChunk(content=TextContentBlock(text="Hello!"))` can be constructed directly. Extra keyword arguments on connection calls and handlers carry JSON-RPC `_meta`.
 
 ## Next steps
 
-- Browse [`examples/`](https://github.com/agentclientprotocol/python-sdk/tree/main/examples) for fuller agent, client, HTTP/WS, MCP-over-ACP, and Gemini CLI demos.
-- Continue to [Protocol Features (v1)](protocol-features.md), [Web Transport](web-transport.md), or [Experimental Protocol v2](experimental-v2.md).
+- Browse [`examples/`](https://github.com/agentclientprotocol/python-sdk/tree/main/examples) for fuller agent, client, HTTP/WebSocket, MCP-over-ACP, and Gemini CLI scripts.
+- Continue to [Protocol Features (v1)](protocol-features.md), [Web Transport](web-transport.md), [Protocol v2 (Preview)](experimental-v2.md), or the [API Reference](api-reference.md).
