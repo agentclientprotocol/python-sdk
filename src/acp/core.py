@@ -8,6 +8,7 @@ from ``acp.core``. Keep the surface API stable by forwarding to the new homes.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from typing import Any
 
 from .agent.connection import AgentSideConnection
@@ -58,22 +59,26 @@ async def run_agent(
         **connection_kwargs: Additional keyword arguments to pass to the
             :class:`AgentSideConnection` constructor.
     """
-    from .stdio import stdio_streams
+    from .stdio import _owned_stdio_streams
 
-    if input_stream is None and output_stream is None:
-        output_stream, input_stream = await stdio_streams(limit=stdio_buffer_limit_bytes)
-    conn = AgentSideConnection(
-        agent,
-        input_stream,
-        output_stream,
-        listening=False,
-        use_unstable_protocol=use_unstable_protocol,
-        **connection_kwargs,
+    streams = (
+        _owned_stdio_streams(stdio_buffer_limit_bytes)
+        if input_stream is None and output_stream is None
+        else nullcontext((output_stream, input_stream))
     )
-    try:
-        await conn.listen()
-    finally:
-        await asyncio.shield(conn.close())
+    async with streams as (reader, writer):
+        conn = AgentSideConnection(
+            agent,
+            writer,
+            reader,
+            listening=False,
+            use_unstable_protocol=use_unstable_protocol,
+            **connection_kwargs,
+        )
+        try:
+            await conn.listen()
+        finally:
+            await asyncio.shield(conn.close())
 
 
 def connect_to_agent(
