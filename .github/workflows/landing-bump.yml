@@ -1,0 +1,139 @@
+name: Landing security bump
+
+on:
+  schedule:
+    - cron: '23 2 * * 1'
+  workflow_dispatch:
+  # A signature-verifying relay must send the alert number as client_payload.alert_number.
+  repository_dispatch:
+    types: [dependabot_alert]
+  workflow_run:
+    workflows: [Main]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  check-alerts:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      vulnerability-alerts: read
+    outputs:
+      count: ${{ steps.alerts.outputs.count }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check open security alerts
+        id: alerts
+        env:
+          LANDING_MODEL: ${{ secrets.LANDING_MODEL || vars.LANDING_MODEL }}
+        run: |
+          if [ -z "$LANDING_MODEL" ]; then
+            echo "count=0" >> "$GITHUB_OUTPUT"
+            echo "Landing model is not configured."
+            exit 0
+          fi
+          count=$(gh api --method GET "repos/$GH_REPO/dependabot/alerts" -f state=open -f per_page=1 --jq 'length')
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [ "$count" -eq 0 ]; then
+            echo "No open Dependabot alerts."
+          fi
+
+  bump:
+    needs: [check-alerts]
+    # Landing checks the PR's author and current head before delegating a failed run.
+    if: >-
+      always() && !cancelled() &&
+      ((needs.check-alerts.result == 'success' && needs.check-alerts.outputs.count == '1') ||
+       github.event_name == 'repository_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'failure' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        vars.LANDING_BUMP_ON_FAILURE != 'false'))
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+      vulnerability-alerts: read
+    concurrency:
+      group: landing-security-bump-${{ github.repository_id }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check Landing configuration
+        id: landing-config
+        env:
+          LANDING_MODEL: ${{ secrets.LANDING_MODEL || vars.LANDING_MODEL }}
+        run: |
+          if [ -n "$LANDING_MODEL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out trusted default branch
+        if: steps.landing-config.outputs.enabled == 'true'
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up the environment
+        if: steps.landing-config.outputs.enabled == 'true'
+        uses: ./.github/actions/setup-python-env
+      - name: Configure Git authentication
+        if: steps.landing-config.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.LANDING_GITHUB_TOKEN || github.token }}
+        run: gh auth setup-git
+      - name: Remediate vulnerable dependencies
+        if: steps.landing-config.outputs.enabled == 'true'
+        uses: bubbuild/landing@9014baa64f82893dc194a3f1e31391737f68c426
+        env:
+          GH_TOKEN: ${{ secrets.LANDING_GITHUB_TOKEN || github.token }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          LANDING_MODEL: ${{ secrets.LANDING_MODEL || vars.LANDING_MODEL }}
+          LANDING_API_KEY: ${{ secrets.LANDING_API_KEY }}
+          LANDING_API_BASE: ${{ secrets.LANDING_API_BASE || vars.LANDING_API_BASE }}
+          LANDING_COMPLETION_ARGS: ${{ vars.LANDING_COMPLETION_ARGS || '{}' }}
+        with:
+          command: bump
+          upstream-workflow: Main
+          bump-on-failure: ${{ vars.LANDING_BUMP_ON_FAILURE || 'true' }}
+          dependency-update-actors: |
+            dependabot[bot]
+            renovate[bot]
+            github-actions[bot]
+            ${{ vars.LANDING_DEPENDENCY_UPDATE_ACTORS }}
+          checked-revision: ''
+          checks: |
+            make check
+            make test
+          instruction: |
+            In agentclientprotocol/python-sdk, inspect open Dependabot alerts and make security fixes only.
+            Skip routine upgrades and stop if alert access fails. For closed alerts, only reconcile tracked remediation.
+            For failed CI on a security dependency PR, verify its current head and failed checks. Make only
+            necessary repairs on its existing branch without force-pushing.
+            Follow AGENTS.md. Use uv for Python dependencies and use npm only if an alert targets
+            e2e/nightly/ts_interop. Preserve version constraints and pinning style. Scope changes to
+            pyproject.toml, uv.lock, or the affected npm manifest and lockfile as needed for the fix.
+            Reuse matching PRs. Publish new candidates as English drafts on deps/landing-* branches
+            with Conventional Commit titles and evidence of the advisory, fixed version, and checks.
+            Run make check and make test locally before pushing. Main triggers on pull request events.
+            Maintainers decide merges, releases, and alert dismissal. General review and triage are out of scope.
+      - name: Upload Landing artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: landing-security-bump
+          path: ${{ runner.temp }}/landing/
+          if-no-files-found: warn
