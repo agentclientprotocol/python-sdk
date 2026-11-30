@@ -88,9 +88,11 @@ def test_session_accumulator_merges_tool_calls():
         session_update="tool_call",
         tool_call_id="call-1",
         title="Read file",
+        name="read_file",
         status="in_progress",
     )
-    acc.apply(notification("s", start))
+    first_snapshot = acc.apply(notification("s", start))
+    assert first_snapshot.tool_calls["call-1"].name == "read_file"
     progress = ToolCallProgress(
         session_update="tool_call_update",
         tool_call_id="call-1",
@@ -106,7 +108,20 @@ def test_session_accumulator_merges_tool_calls():
     tool = snapshot.tool_calls["call-1"]
     assert tool.status == "completed"
     assert tool.title == "Read file"
+    assert tool.name == "read_file"
     assert tool.content and tool.content[0].content.text == "Done"
+
+
+def test_session_accumulator_updates_tool_name_from_progress():
+    acc = SessionAccumulator()
+    first = acc.apply(notification("s", ToolCallProgress(tool_call_id="call-1", name="read_file")))
+    assert first.tool_calls["call-1"].name == "read_file"
+
+    updated = acc.apply(notification("s", ToolCallProgress(tool_call_id="call-1", name="read_resource")))
+    assert updated.tool_calls["call-1"].name == "read_resource"
+
+    unchanged = acc.apply(notification("s", ToolCallProgress(tool_call_id="call-1", name=None)))
+    assert unchanged.tool_calls["call-1"].name == "read_resource"
 
 
 def test_session_accumulator_records_plan_and_mode():

@@ -14,6 +14,7 @@ Feed raw `SessionNotification` events into one accumulator per UI controller and
 
 - `apply(notification)` merges message chunks, plan updates, mode/config changes, and `tool_call` / `tool_call_update` payloads (including out-of-order updates).
 - `snapshot()` returns an immutable `SessionSnapshot` Pydantic model with copied tool input/output payloads.
+- Each tool call snapshot includes the optional programmatic `name`. An update that omits the name or sets it to `null` leaves the previous name unchanged.
 - `subscribe(callback)` pushes updated snapshots to subscribers whenever state changes.
 - `auto_reset_on_session_change` resets accumulated state automatically when a new `session_id` arrives.
 

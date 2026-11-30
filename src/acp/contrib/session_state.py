@@ -50,6 +50,7 @@ class _MutableToolCallState:
     def __init__(self, tool_call_id: str) -> None:
         self.tool_call_id = tool_call_id
         self.title: str | None = None
+        self.name: str | None = None
         self.kind: ToolKind | None = None
         self.status: ToolCallStatus | None = None
         self.content: list[Any] | None = None
@@ -59,6 +60,7 @@ class _MutableToolCallState:
 
     def apply_start(self, update: ToolCallStart) -> None:
         self.title = update.title
+        self.name = update.name
         self.kind = update.kind
         self.status = update.status
         self.content = _copy_model_list(update.content)
@@ -69,6 +71,8 @@ class _MutableToolCallState:
     def apply_progress(self, update: ToolCallProgress) -> None:
         if update.title is not None:
             self.title = update.title
+        if update.name is not None:
+            self.name = update.name
         if update.kind is not None:
             self.kind = update.kind
         if update.status is not None:
@@ -86,6 +90,7 @@ class _MutableToolCallState:
         return ToolCallView(
             tool_call_id=self.tool_call_id,
             title=self.title,
+            name=self.name,
             kind=self.kind,
             status=self.status,
             content=tuple(item.model_copy(deep=True) for item in self.content) if self.content else None,
@@ -102,6 +107,7 @@ class ToolCallView(BaseModel):
 
     tool_call_id: str
     title: str | None
+    name: str | None = None
     kind: ToolKind | None
     status: ToolCallStatus | None
     content: tuple[Any, ...] | None
