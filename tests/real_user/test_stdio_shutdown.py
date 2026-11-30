@@ -13,9 +13,13 @@ from acp.transports import spawn_stdio_transport
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("runner", "version"), [("v1", 1), ("v2", 2), ("dual", 1), ("dual", 2)])
-async def test_agent_shutdown_after_stdio_eof(runner: str, version: int) -> None:
+@pytest.mark.parametrize("blocking", [True, False], ids=["blocking", "nonblocking"])
+async def test_agent_shutdown_after_stdio_eof(runner: str, version: int, blocking: bool) -> None:
+    if not blocking and sys.platform == "win32":
+        pytest.skip("POSIX nonblocking pipe state")
     script = textwrap.dedent("""
         import asyncio
+        import os
         import sys
 
         from acp import run_agent, schema
@@ -42,18 +46,28 @@ async def test_agent_shutdown_after_stdio_eof(runner: str, version: int) -> None
             else:
                 await AgentProtocolRouter(v1=lambda _: V1Agent(), v2=lambda _: V2Agent()).run()
 
+        if os.name == "posix":
+            blocking = sys.argv[2] == "True"
+            os.set_blocking(sys.stdin.fileno(), blocking)
+            os.set_blocking(sys.stdout.fileno(), blocking)
+
         asyncio.run(main())
+
+        assert not sys.stdin.closed
+        assert not sys.stdout.closed
+        if os.name == "posix":
+            assert os.get_blocking(sys.stdin.fileno()) == blocking
+            assert os.get_blocking(sys.stdout.fileno()) == blocking
+        print("after-shutdown", flush=True)
     """)
     params = {"protocolVersion": version}
     if version == 2:
         params = {"protocolVersion": version, "info": {"name": "test-client", "version": "0"}}
     initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}
 
-    async with spawn_stdio_transport(sys.executable, "-W", "error::ResourceWarning", "-c", script, runner) as (
-        reader,
-        writer,
-        process,
-    ):
+    async with spawn_stdio_transport(
+        sys.executable, "-W", "error::ResourceWarning", "-c", script, runner, str(blocking)
+    ) as (reader, writer, process):
         writer.write(json.dumps(initialize).encode() + b"\n")
         await writer.drain()
         response = json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
@@ -64,6 +78,8 @@ async def test_agent_shutdown_after_stdio_eof(runner: str, version: int) -> None
     stderr = await asyncio.wait_for(process.stderr.read(), timeout=5)
     assert process.returncode == 0, stderr.decode()
     assert stderr == b"", stderr.decode()
+    stdout = await asyncio.wait_for(reader.read(), timeout=5)
+    assert stdout.splitlines() == [b"after-shutdown"]
 
 
 @pytest.mark.asyncio

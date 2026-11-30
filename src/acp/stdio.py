@@ -4,6 +4,7 @@ import asyncio
 import asyncio.subprocess as aio_subprocess
 import contextlib
 import logging
+import os
 import platform
 import sys
 from asyncio import transports as aio_transports
@@ -11,7 +12,7 @@ from asyncio.streams import FlowControlMixin
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, Literal, cast
 
 from .agent.connection import AgentSideConnection
 from .client.connection import ClientSideConnection
@@ -118,19 +119,38 @@ async def _windows_stdio_streams(
     return reader, writer
 
 
+def _duplicate_stdio_file(fd: int, mode: Literal["rb", "wb"]) -> BinaryIO:
+    duplicate = os.dup(fd)
+    try:
+        return os.fdopen(duplicate, mode, buffering=0)
+    except BaseException:
+        os.close(duplicate)
+        raise
+
+
 async def _posix_stdio_streams(
     loop: asyncio.AbstractEventLoop,
     limit: int | None = None,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, aio_transports.ReadTransport]:
-    # Reader from stdin
     reader = asyncio.StreamReader(limit=limit) if limit is not None else asyncio.StreamReader()
     reader_protocol = asyncio.StreamReaderProtocol(reader)
-    read_transport, _ = await loop.connect_read_pipe(lambda: reader_protocol, sys.stdin)
-
-    # Writer to stdout with protocol providing _drain_helper
-    write_protocol = _WritePipeProtocol()
+    stdin_file = _duplicate_stdio_file(sys.stdin.fileno(), "rb")
     try:
-        transport, _ = await loop.connect_write_pipe(lambda: write_protocol, sys.stdout)
+        read_transport, _ = await loop.connect_read_pipe(lambda: reader_protocol, stdin_file)
+    except BaseException:
+        stdin_file.close()
+        raise
+
+    try:
+        write_protocol = _WritePipeProtocol()
+        with contextlib.suppress(OSError):
+            sys.stdout.flush()
+        stdout_file = _duplicate_stdio_file(sys.stdout.fileno(), "wb")
+        try:
+            transport, _ = await loop.connect_write_pipe(lambda: write_protocol, stdout_file)
+        except BaseException:
+            stdout_file.close()
+            raise
     except BaseException:
         read_transport.close()
         raise
@@ -155,6 +175,9 @@ async def stdio_streams(limit: int | None = None) -> tuple[asyncio.StreamReader,
     ``drain()`` reports a disconnected output pipe, including while waiting for
     buffered output to be consumed.
 
+    On POSIX, closing the writer closes its duplicate of stdout. The original
+    standard streams remain open and share the duplicates' blocking modes.
+
     Args:
         limit: Optional buffer limit for the stdin reader.
     """
@@ -168,21 +191,35 @@ async def _owned_stdio_streams(
     *,
     close_timeout: float = 2.0,
 ) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
-    reader, writer, read_transport = await _open_stdio_streams(limit)
+    # Duplicated POSIX descriptors share the original handles' blocking modes.
+    blocking_modes = (
+        {fd: os.get_blocking(fd) for fd in (sys.stdin.fileno(), sys.stdout.fileno())}
+        if platform.system() != "Windows"
+        else {}
+    )
     try:
-        yield reader, writer
-    finally:
-        if read_transport is not None:
-            read_transport.close()
-        writer.close()
+        reader, writer, read_transport = await _open_stdio_streams(limit)
         try:
-            await asyncio.wait_for(asyncio.shield(writer.wait_closed()), timeout=close_timeout)
-        except asyncio.TimeoutError:
-            writer.transport.abort()
-            with contextlib.suppress(ConnectionError):
-                await asyncio.shield(writer.wait_closed())
-        except ConnectionError:
-            pass
+            yield reader, writer
+        finally:
+            if read_transport is not None:
+                read_transport.close()
+            writer.close()
+            try:
+                await asyncio.wait_for(asyncio.shield(writer.wait_closed()), timeout=close_timeout)
+            except asyncio.TimeoutError:
+                writer.transport.abort()
+                with contextlib.suppress(ConnectionError):
+                    await asyncio.shield(writer.wait_closed())
+            except asyncio.CancelledError:
+                writer.transport.abort()
+                raise
+            except ConnectionError:
+                pass
+    finally:
+        for fd, blocking in blocking_modes.items():
+            with contextlib.suppress(OSError):
+                os.set_blocking(fd, blocking)
 
 
 @asynccontextmanager
