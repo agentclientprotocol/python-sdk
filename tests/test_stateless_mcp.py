@@ -11,6 +11,7 @@ from acp import schema as v1_schema
 from acp._transport import memory_transport_pair
 from acp.agent.connection import AgentSideConnection
 from acp.client.connection import ClientSideConnection
+from acp.connection import Connection
 from acp.exceptions import RequestError
 from acp.experimental import v2
 from acp.interfaces import Agent as AgentProtocol
@@ -231,17 +232,31 @@ async def test_cancellation_is_per_outer_request(peers):
 
 
 @pytest.mark.asyncio
-async def test_removed_binding_methods_and_reverse_calls_are_not_exposed(peers):
-    a, c, _, _ = peers
+async def test_removed_binding_methods_and_reverse_calls_are_not_exposed(peers, schema):
+    a, c, _, client = peers
     assert not hasattr(a, "connect_mcp")
     assert not hasattr(a, "disconnect_mcp")
     assert not hasattr(a, "notify_mcp")
     assert not hasattr(c, "mcp_message")
-    for method in ("mcp/connect", "mcp/disconnect"):
-        with pytest.raises(RequestError) as error:
-            await a._conn.send_request(method, {"serverId": "s"})
-        assert isinstance(error.value, RequestError)
-        assert error.value.code == -32601
+
+    async def initialize(method, params, is_notification):
+        assert method == "initialize"
+        return {"protocolVersion": 2, "info": {"name": "test", "version": "1"}}
+
+    raw_transport, client_transport = memory_transport_pair()
+    sdk_client = (
+        v2.ClientSideConnection(cast(ClientProtocol, client), client_transport)
+        if schema is v2.schema
+        else ClientSideConnection(cast(ClientProtocol, client), client_transport, use_unstable_protocol=True)
+    )
+    async with Connection(initialize, raw_transport) as raw_peer, sdk_client:
+        if schema is v2.schema:
+            await asyncio.wait_for(
+                sdk_client.initialize(protocol_version=2, info=schema.Implementation(name="test", version="1")), 1
+            )
+        for method in ("mcp/connect", "mcp/disconnect"):
+            with pytest.raises(RequestError, check=lambda error: error.code == -32601):
+                await asyncio.wait_for(raw_peer.send_request(method, {"serverId": "s"}), 1)
 
 
 @pytest.mark.asyncio

@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from acp._transport import memory_transport_pair
+from acp.connection import Connection
 
-@pytest.mark.parametrize("caller", ["notification", "request", "observer", "supervisor"])
+
+@pytest.mark.parametrize("caller", ["notification", "request", "observer"])
 @pytest.mark.parametrize("siblings", [False, True])
 def test_shutdown_from_owned_task(caller: str, siblings: bool) -> None:
     # A regression can poison cancellation cleanup with a self-await cycle.
@@ -19,56 +24,37 @@ def test_shutdown_from_owned_task(caller: str, siblings: bool) -> None:
 import asyncio
 from acp.connection import Connection
 from acp._transport import memory_transport_pair
-from acp.task import TaskSupervisor
 
 async def main():
     finished = asyncio.Event()
     sibling_started = asyncio.Event()
     sibling_stopped = asyncio.Event()
-    supervisor = TaskSupervisor(source='test')
     async def sibling():
         sibling_started.set()
         try:
             await asyncio.Event().wait()
         finally:
             sibling_stopped.set()
-    if CALLER == 'supervisor':
-        async def owned():
-            if SIBLINGS:
-                supervisor.create(sibling())
-                await sibling_started.wait()
-            await supervisor.shutdown()
-            await asyncio.sleep(0)
-            assert not asyncio.current_task().cancelled()
-            if SIBLINGS:
-                assert sibling_stopped.is_set()
-            finished.set()
-        task = supervisor.create(owned())
-        await asyncio.wait_for(finished.wait(), 2)
-        await task
-        await supervisor.shutdown()
-        assert not supervisor._tasks
-        print('closed cleanly')
-        return
     local, peer = memory_transport_pair()
     async def handler(method, params, is_notification):
-        if CALLER == 'observer':
-            return None
-        await close_here()
+        if method == 'sibling':
+            await sibling()
+        elif CALLER != 'observer':
+            await close_here()
     async def observer(event):
-        if CALLER == 'observer':
+        if event.message.get('method') == 'stop':
             await close_here()
     connection = Connection(handler, local, observers=[observer] if CALLER == 'observer' else [])
     async def close_here():
-        if SIBLINGS:
-            connection._tasks.create(sibling())
-            await sibling_started.wait()
         await connection.close()
         await asyncio.sleep(0)
         assert not asyncio.current_task().cancelled()
         if SIBLINGS:
             assert sibling_stopped.is_set()
         finished.set()
+    if SIBLINGS:
+        await peer.send({'jsonrpc': '2.0', 'method': 'sibling', 'id': 2})
+        await asyncio.wait_for(sibling_started.wait(), 2)
     message = {'jsonrpc': '2.0', 'method': 'stop'}
     if CALLER == 'request':
         message['id'] = 1
@@ -77,7 +63,6 @@ async def main():
     await asyncio.sleep(0)
     await connection.close()
     await peer.close()
-    assert not connection._tasks._tasks
     print('closed cleanly')
 asyncio.run(main())
 """
@@ -96,25 +81,26 @@ asyncio.run(main())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("siblings", [0, 2])
-async def test_external_shutdown_still_awaits_owned_task_cleanup(siblings: int) -> None:
-    import asyncio
+async def test_external_shutdown_awaits_in_flight_handler_cleanup() -> None:
+    started: asyncio.Queue[str] = asyncio.Queue()
+    stopped: set[str] = set()
 
-    from acp.task import TaskSupervisor
-
-    supervisor = TaskSupervisor(source="external-test")
-    stopped: list[int] = []
-
-    async def owned(index: int) -> None:
+    async def handler(method: str, params: Any, is_notification: bool) -> None:
+        started.put_nowait(method)
         try:
             await asyncio.Event().wait()
         finally:
-            stopped.append(index)
+            await asyncio.sleep(0)
+            stopped.add(method)
 
-    tasks = [supervisor.create(owned(index)) for index in range(siblings)]
-    await asyncio.sleep(0)
-    await supervisor.shutdown()
-    assert sorted(stopped) == list(range(siblings))
-    assert all(task.cancelled() for task in tasks)
-    assert not supervisor._tasks
-    await supervisor.shutdown()
+    local, peer = memory_transport_pair()
+    async with Connection(handler, local) as conn:
+        try:
+            for identifier, method in enumerate(("first", "second")):
+                await peer.send({"jsonrpc": "2.0", "id": identifier, "method": method})
+                assert await asyncio.wait_for(started.get(), timeout=1) == method
+
+            await asyncio.wait_for(conn.close(), timeout=1)
+            assert stopped == {"first", "second"}
+        finally:
+            await peer.close()

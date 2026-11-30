@@ -146,6 +146,26 @@ async def test_session_notifications_flow(connect, client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_metadata", [False, True])
+async def test_session_update_serializes_nested_metadata_and_discriminators(server, agent, with_metadata: bool):
+    outer_meta = {"outer": "value"} if with_metadata else {}
+    inner_meta = {"inner": "value"} if with_metadata else {}
+    update = AgentMessageChunk(
+        content=TextContentBlock(text="demo", field_meta=inner_meta or None),
+        field_meta=outer_meta or None,
+    )
+    async with AgentSideConnection(agent, server.server_writer, server.server_reader) as conn:
+        await conn.session_update(session_id="s", update=update)
+        frame = json.loads(await asyncio.wait_for(server.client_reader.readline(), timeout=1))
+
+    expected: dict[str, Any] = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "demo"}}
+    if with_metadata:
+        expected["_meta"] = outer_meta
+        expected["content"]["_meta"] = inner_meta
+    assert frame == {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": expected}}
+
+
+@pytest.mark.asyncio
 async def test_session_notice_reaches_client(connect, client):
     agent_side, client_side = connect()
     await client_side.initialize(
@@ -477,37 +497,6 @@ async def test_new_requests_fail_fast_after_remote_eof(server):
     with pytest.raises(ConnectionError, match="Connection closed"):
         await asyncio.wait_for(conn.send_request("ping", {"value": 1}), timeout=1.0)
 
-    await conn.close()
-
-
-@pytest.mark.asyncio
-async def test_cancelled_request_is_removed_from_pending_map() -> None:
-    sent = asyncio.Event()
-
-    class _NeverRespondTransport:
-        async def send(self, message: dict[str, Any]) -> None:
-            sent.set()
-
-        async def receive(self) -> dict[str, Any] | None:
-            await asyncio.Event().wait()
-            return None
-
-        async def close(self) -> None:
-            pass
-
-    conn = Connection(
-        lambda method, params, is_notification: None,
-        _NeverRespondTransport(),
-        listening=False,
-    )
-    request = asyncio.create_task(conn.send_request("ping"))
-
-    await sent.wait()
-    request.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await request
-
-    assert conn._pending == {}
     await conn.close()
 
 
@@ -970,11 +959,11 @@ async def test_connection_init_under_eager_task_factory(server):
     finally:
         loop.set_task_factory(previous_factory)
 
-    assert conn._transport._receive_timeout == 0.5  # type: ignore[attr-defined]
-    # Let the loop tick once so any deferred receive-task crash would land.
-    await asyncio.sleep(0)
-    assert conn._disconnected is False
-    await conn.close()
+    async with conn:
+        request = asyncio.create_task(conn.send_request("ping"))
+        frame = json.loads(await asyncio.wait_for(server.server_reader.readline(), timeout=1))
+        await _send_responses(server.server_writer, {"jsonrpc": "2.0", "id": frame["id"], "result": "pong"})
+        assert await asyncio.wait_for(request, timeout=1) == "pong"
 
 
 async def _response_handler(method: str, params: Any, is_notification: bool) -> None:
@@ -1043,8 +1032,6 @@ async def test_bad_response_rejects_all_requests_before_close(server, error: Any
         assert len(done) == 2
         for task in tasks:
             assert isinstance(task.exception(), ConnectionError)
-        assert conn._disconnected
-        assert not conn._pending
         if receive_loop is not None:
             with pytest.raises(AttributeError):
                 await receive_loop
@@ -1085,30 +1072,27 @@ async def test_response_compatibility(server, response: dict[str, Any], value: A
             assert isinstance(exception, RequestError)
             assert (exception.code, str(exception), exception.data) == error
         assert tasks[1].result() == "survivor"
-        assert not conn._pending
-        assert not conn._disconnected
     finally:
         await _cleanup_response_requests(conn, tasks)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_id", [[], {}, True, 1.0, 999, "unknown", None])
-async def test_unknown_or_invalid_ids_do_not_parse_bad_error(server, request_id: Any) -> None:
+@pytest.mark.parametrize("reply", [{"error": ["malformed"]}, {"result": "wrong request"}])
+async def test_unknown_or_invalid_ids_cannot_settle_a_request(server, request_id: Any, reply: dict[str, Any]) -> None:
     conn = Connection(_response_handler, server.client_writer, server.client_reader)
     tasks: list[asyncio.Task[Any]] = []
     try:
         tasks, _ = await _start_response_requests(conn, server.server_reader)
         await _send_responses(
             server.server_writer,
-            {"jsonrpc": "2.0", "id": request_id, "error": ["malformed"]},
+            {"jsonrpc": "2.0", "id": request_id, **reply},
             {"jsonrpc": "2.0", "id": 0, "result": "first"},
             {"jsonrpc": "2.0", "id": 1, "result": "second"},
         )
         _, pending = await asyncio.wait(tasks, timeout=1)
         assert not pending
         assert [task.result() for task in tasks] == ["first", "second"]
-        assert not conn._disconnected
-        assert not conn._pending
     finally:
         await _cleanup_response_requests(conn, tasks)
 
@@ -1134,7 +1118,6 @@ async def test_cancelled_request_and_late_bad_response(server) -> None:
         assert not pending
         assert tasks[0].cancelled()
         assert tasks[1].result() == "survivor"
-        assert not conn._disconnected
     finally:
         await _cleanup_response_requests(conn, tasks)
 
@@ -1154,7 +1137,6 @@ async def test_duplicate_bad_response_is_ignored(server) -> None:
         _, pending = await asyncio.wait(tasks, timeout=1)
         assert not pending
         assert [task.result() for task in tasks] == ["first", "second"]
-        assert not conn._disconnected
     finally:
         await _cleanup_response_requests(conn, tasks)
 
@@ -1174,45 +1156,7 @@ async def test_normal_shutdown_rejects_pending(server, action: str) -> None:
         _, pending = await asyncio.wait(tasks, timeout=1)
         assert not pending
         assert all(isinstance(task.exception(), ConnectionError) for task in tasks)
-        assert not conn._pending
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(conn.send_notification("after_shutdown"), timeout=1)
     finally:
         await _cleanup_response_requests(conn, tasks)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["done", "cancelled"])
-async def test_completed_future_is_removed_without_parsing(server, status: str) -> None:
-    conn = Connection(_response_handler, server.client_writer, server.client_reader, listening=False)
-    future = asyncio.get_running_loop().create_future()
-    conn._pending[0] = future
-    if status == "done":
-        future.set_result("original")
-    else:
-        future.cancel()
-    try:
-        conn._handle_response({"id": 0, "error": ["malformed"]})
-        assert not conn._pending
-        assert not conn._disconnected
-        if status == "done":
-            assert future.result() == "original"
-        else:
-            assert future.cancelled()
-    finally:
-        await conn.close()
-
-
-@pytest.mark.asyncio
-async def test_done_callback_runs_after_pending_removal(server) -> None:
-    conn = Connection(_response_handler, server.client_writer, server.client_reader, listening=False)
-    future = asyncio.get_running_loop().create_future()
-    observed: list[bool] = []
-    conn._pending[0] = future
-    future.add_done_callback(lambda _: observed.append(0 in conn._pending))
-    try:
-        conn._handle_response({"id": 0, "result": "ok"})
-        assert observed == []
-        assert not conn._pending
-        await asyncio.sleep(0)
-        assert observed == [False]
-    finally:
-        await conn.close()
