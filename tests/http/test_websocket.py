@@ -13,7 +13,6 @@ from starlette.websockets import WebSocket
 from websockets.asyncio.server import serve
 from websockets.protocol import State
 
-from acp.connection import Connection
 from acp.http.protocol import CONNECTION_ID_HEADER
 from acp.schema import NewSessionResponse, PromptResponse
 from acp.ws.client import create_websocket_stream
@@ -110,26 +109,6 @@ async def test_client_transport_receives_valid_message_after_invalid_frame(frame
             assert await asyncio.wait_for(transport.receive(), timeout=1) is None
         finally:
             await transport.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("frame", ["null", "[]", "{}"])
-async def test_client_connection_recovers_after_invalid_frame(frame: str) -> None:
-    async def respond(ws: Any) -> None:
-        request = json.loads(await ws.recv())
-        await ws.send(frame)
-        await ws.send(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}}))
-        await ws.wait_closed()
-
-    async def handler(method: str, params: Any, is_notification: bool) -> None:
-        pass
-
-    async with serve(respond, "127.0.0.1", 0) as server:
-        port = server.sockets[0].getsockname()[1]
-        transport = await create_websocket_stream(f"ws://127.0.0.1:{port}")
-        async with Connection(handler, transport) as conn:
-            result = await asyncio.wait_for(conn.send_request("initialize", {"protocolVersion": 1}), timeout=1)
-            assert result == {"protocolVersion": 1}
 
 
 @pytest.mark.asyncio

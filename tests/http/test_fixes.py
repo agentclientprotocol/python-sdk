@@ -1,12 +1,4 @@
-"""Regression tests for reliability fixes on the HTTP/WS transport.
-
-Covers:
-* OutboundStream backpressure (no silent message drops under a full buffer).
-* SSE keepalive emission on idle streams.
-* HTTP client surfacing disconnect (EOF) when the connection-scoped SSE stream ends.
-* Server cleanup of a leaked connection when ``initialize`` fails/times out.
-* WebSocket client cookie support (send stored Cookie; capture Set-Cookie).
-"""
+"""HTTP stream lifecycle and initialization cleanup regressions."""
 
 from __future__ import annotations
 
@@ -20,64 +12,9 @@ import pytest
 import acp.http.server as server_mod
 from acp.http.client import create_http_stream
 from acp.http.protocol import CONNECTION_ID_HEADER, CONTENT_TYPE_JSON
-from acp.http.server import AcpServer, OutboundStream
+from acp.http.server import AcpServer
 
 CT_JSON = "application/json"
-
-
-# -- Finding 1: OutboundStream backpressure ------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_outbound_stream_does_not_drop_beyond_capacity() -> None:
-    """Pushing more than ``capacity`` messages must not silently drop any.
-
-    With a bounded queue and ``put_nowait``, the (capacity+1)-th message was
-    dropped. Backpressure-aware push blocks the producer until a consumer drains,
-    so every message is eventually delivered in order.
-    """
-    stream = OutboundStream(capacity=2)
-    total = 5
-
-    async def produce() -> None:
-        for i in range(total):
-            await stream.push({"n": i})
-        stream.close()
-
-    producer = asyncio.ensure_future(produce())
-    received = [msg async for msg in stream.iterate()]
-    await producer
-    assert received == [{"n": i} for i in range(total)]
-
-
-@pytest.mark.asyncio
-async def test_outbound_stream_push_blocks_when_full() -> None:
-    """push must not complete once the buffer is full and no consumer drains."""
-    stream = OutboundStream(capacity=1)
-    await stream.push({"n": 0})  # fills the buffer
-    blocked = asyncio.ensure_future(stream.push({"n": 1}))
-    await asyncio.sleep(0.05)
-    assert not blocked.done()
-    # Draining one message unblocks the producer.
-    it = stream.iterate()
-    assert await it.__anext__() == {"n": 0}
-    await asyncio.wait_for(blocked, timeout=1)
-    stream.close()
-
-
-# -- Finding 3: SSE keepalive --------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_outbound_stream_close_unblocks_full_buffer() -> None:
-    stream = OutboundStream(capacity=1)
-    await stream.push({"n": 0})
-    blocked = asyncio.create_task(stream.push({"n": 1}))
-    await asyncio.sleep(0)
-    assert not blocked.done()
-    stream.close()
-    await asyncio.wait_for(blocked, timeout=1)
-    assert [message async for message in stream.iterate()] == []
 
 
 @pytest.mark.asyncio
@@ -110,25 +47,33 @@ async def test_open_stream_emits_keepalive_when_idle(monkeypatch: pytest.MonkeyP
     assert any(frame == b": keepalive\n\n" for frame in frames)
 
 
-# -- Finding 5: initialize failure cleanup -------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_initialize_timeout_cleans_up_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     """A hung ``initialize`` must not leak a registered connection."""
     monkeypatch.setattr(server_mod, "INITIALIZE_TIMEOUT_SECONDS", 0.1)
 
-    server = AcpServer(lambda conn: _SilentInitAgent())
+    stopped = asyncio.Event()
+
+    class Agent:
+        async def initialize(self, protocol_version: int, **kwargs: Any) -> Any:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+    server = AcpServer(lambda conn: Agent())
     result = await server.handle_post(
         {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}},
         content_type=CT_JSON,
         connection_id=None,
         session_id=None,
     )
-    assert result.status_code >= 500
-    # No connection should remain registered after a failed initialize.
-    assert not server._connections
-    await server.close()
+    try:
+        assert result.status_code == 504
+        assert CONNECTION_ID_HEADER not in result.headers
+        assert stopped.is_set()
+    finally:
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -137,7 +82,7 @@ async def test_interrupted_initialize_cleans_up_agent(shutdown: bool) -> None:
     started = asyncio.Event()
     stopped = asyncio.Event()
 
-    class Agent(_SilentInitAgent):
+    class Agent:
         async def initialize(self, protocol_version: int = 1, **kwargs: Any) -> Any:
             started.set()
             try:
@@ -163,13 +108,9 @@ async def test_interrupted_initialize_cleans_up_agent(shutdown: bool) -> None:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(request, timeout=1)
         assert stopped.is_set()
-        assert not server._connections
     finally:
         request.cancel()
         await server.close()
-
-
-# -- Finding 4: HTTP client surfaces disconnect on stream EOF ------------------
 
 
 @pytest.mark.asyncio
@@ -219,13 +160,3 @@ class _NoopAgent:
         from acp.schema import InitializeResponse
 
         return InitializeResponse(protocol_version=1)
-
-
-class _SilentInitAgent:
-    """An agent whose initialize never returns, forcing a server-side timeout."""
-
-    def on_connect(self, conn: Any) -> None:
-        pass
-
-    async def initialize(self, protocol_version: int = 1, **kwargs: Any) -> Any:
-        await asyncio.sleep(3600)

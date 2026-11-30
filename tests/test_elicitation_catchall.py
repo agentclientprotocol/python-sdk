@@ -5,14 +5,15 @@ values must resolve to the catch-all variant while preserving the raw payload, a
 known values must still resolve to their specific typed variant.
 """
 
-from typing import get_type_hints
+import asyncio
+from typing import cast, get_type_hints
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from acp import Client
-from acp._protocol_adapters import _mode_from_create_elicitation_request
+from acp import Client, connect_to_agent
 from acp.agent.connection import AgentSideConnection
+from acp.connection import Connection
 from acp.exceptions import RequestError
 from acp.schema import (
     AcceptElicitationResponse,
@@ -88,19 +89,42 @@ def test_custom_elicitation_request_preserves_mode_and_payload() -> None:
     assert parsed.model_dump(by_alias=True)["codec"] == "opus"
 
 
-def test_unknown_elicitation_mode_dispatches_to_clean_request_error() -> None:
-    # A custom mode parses (above); the client router must then reject it with a clean
-    # RequestError (invalid params) rather than a bare TypeError that surfaces as an
-    # opaque -32603 internal error.
-    request = _REQUEST.validate_python({
-        "mode": "x-voice",
-        "message": "hi",
-        "sessionId": "sess-1",
-    })
-    with pytest.raises(RequestError) as exc_info:
-        _mode_from_create_elicitation_request(request)
-    assert isinstance(exc_info.value, RequestError)
-    assert exc_info.value.code == -32602
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_custom_elicitation_mode_dispatches_over_the_wire(server, legacy: bool) -> None:
+    class ModernClient(Client):
+        async def create_elicitation(self, **kwargs):
+            pytest.fail("Unsupported modes must fail before invoking the handler")
+
+    class LegacyClient:
+        def on_connect(self, conn):
+            pass
+
+        async def createElicitation(self, params):
+            assert isinstance(params, CreateOtherElicitationRequest)
+            assert params.mode == "x-voice"
+            return {"action": "decline"}
+
+    async def handler(method, params, is_notification):
+        pytest.fail(f"Unexpected incoming method: {method}")
+
+    async with (
+        connect_to_agent(
+            cast(Client, LegacyClient()) if legacy else ModernClient(),
+            server.client_writer,
+            server.client_reader,
+            use_unstable_protocol=True,
+        ),
+        Connection(handler, server.server_writer, server.server_reader) as peer,
+    ):
+        payload = {"mode": "x-voice", "message": "hi", "sessionId": "s"}
+        request = peer.send_request("elicitation/create", payload)
+        if legacy:
+            with pytest.warns(DeprecationWarning):
+                assert await asyncio.wait_for(request, timeout=1) == {"action": "decline"}
+        else:
+            with pytest.raises(RequestError, check=lambda error: error.code == -32602):
+                await asyncio.wait_for(request, timeout=1)
 
 
 def test_elicitation_property_schema_catchall() -> None:

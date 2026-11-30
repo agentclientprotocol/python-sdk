@@ -255,3 +255,9 @@ def test_models_match_golden(name: str, builder: Callable[[], BaseModel]) -> Non
     model = builder()
     assert isinstance(model, BaseModel)
     assert _dump_model(model) == raw
+
+
+def test_generated_field_descriptions_are_introspectable() -> None:
+    path_description = "Absolute path to the file to read."
+    assert ReadTextFileRequest.model_fields["path"].description == path_description
+    assert ReadTextFileRequest.model_json_schema()["properties"]["path"]["description"] == path_description

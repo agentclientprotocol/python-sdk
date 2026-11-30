@@ -1,8 +1,9 @@
-"""WebSocket client cookie support (RFD §5: cookies MUST work on WS transport)."""
+"""WebSocket clients carry cookies from one handshake to the next."""
 
 from __future__ import annotations
 
 import asyncio
+from http.cookies import SimpleCookie
 from typing import Any
 
 import pytest
@@ -13,43 +14,33 @@ from acp.ws.client import create_websocket_stream
 
 
 @pytest.mark.asyncio
-async def test_ws_client_captures_set_cookie_from_handshake() -> None:
-    """A caller-owned cookie store must capture Set-Cookie from the upgrade response."""
+async def test_ws_client_carries_cookies_between_handshakes() -> None:
+    seen: asyncio.Queue[str | None] = asyncio.Queue()
 
     def process_response(connection: Any, request: Any, response: Any) -> Any:
-        response.headers["Set-Cookie"] = "affinity=abc123; Path=/"
+        response.headers["Set-Cookie"] = "affinity=old; Path=/"
+        response.headers["Set-Cookie"] = "flavor=blue; HttpOnly"
+        response.headers["Set-Cookie"] = "affinity=new; Path=/"
+        response.headers["Set-Cookie"] = "malformed"
         return response
 
     async def handler(ws: Any) -> None:
+        seen.put_nowait(ws.request.headers.get("Cookie"))
         await ws.close()
 
     store = MemoryAcpCookieStore()
-    async with serve(handler, "localhost", 0, process_response=process_response) as server:
+    async with serve(handler, "127.0.0.1", 0, process_response=process_response) as server:
         port = server.sockets[0].getsockname()[1]
-        transport = await create_websocket_stream(f"ws://localhost:{port}", cookie_store=store)
+        url = f"ws://127.0.0.1:{port}"
+        transport = await create_websocket_stream(url, cookie_store=store)
         try:
-            assert store.cookie_header() == "affinity=abc123"
+            assert await asyncio.wait_for(seen.get(), timeout=1) is None
         finally:
             await transport.close()
 
-
-@pytest.mark.asyncio
-async def test_ws_client_sends_stored_cookie_on_handshake() -> None:
-    """Stored cookies must be echoed back as a Cookie header on the next handshake."""
-    seen: dict[str, Any] = {}
-
-    async def handler(ws: Any) -> None:
-        seen["cookie"] = ws.request.headers.get("Cookie")
-        await ws.close()
-
-    store = MemoryAcpCookieStore()
-    store.store_set_cookie("affinity=abc123")
-
-    async with serve(handler, "localhost", 0) as server:
-        port = server.sockets[0].getsockname()[1]
-        transport = await create_websocket_stream(f"ws://localhost:{port}", cookie_store=store)
+        transport = await create_websocket_stream(url, cookie_store=store)
         try:
-            await asyncio.sleep(0.05)
-            assert seen.get("cookie") == "affinity=abc123"
+            cookies = SimpleCookie(await asyncio.wait_for(seen.get(), timeout=1))
+            assert {name: cookie.value for name, cookie in cookies.items()} == {"affinity": "new", "flavor": "blue"}
         finally:
             await transport.close()

@@ -9,7 +9,6 @@ from typing import Any
 import httpx2
 import pytest
 
-from acp._sse import serialize_sse_event
 from acp.connection import Connection
 from acp.http.client import AcpHttpStatusError, create_http_stream
 from acp.http.protocol import CONNECTION_ID_HEADER, CONTENT_TYPE_JSON, SESSION_ID_HEADER
@@ -65,11 +64,11 @@ class FakeServer:
         return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, stream=_AsyncByteStream(body()))
 
     def push_conn(self, message: dict[str, Any]) -> None:
-        self.conn_stream.put_nowait(serialize_sse_event(message))
+        self.conn_stream.put_nowait(f"data: {json.dumps(message)}\n\n".encode())
 
     def push_session(self, session_id: str, message: dict[str, Any]) -> None:
         queue = self.session_streams.setdefault(session_id, asyncio.Queue())
-        queue.put_nowait(serialize_sse_event(message))
+        queue.put_nowait(f"data: {json.dumps(message)}\n\n".encode())
 
 
 class _AsyncByteStream(httpx2.AsyncByteStream):
@@ -137,7 +136,7 @@ async def test_connection_scoped_sse_delivers_new_session_result() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", [b"[]", b'"text"', b"42"])
+@pytest.mark.parametrize("payload", [b"[]", b'[{"id":2}]', b'"text"', b"42", b"true", b"false", b"null"])
 async def test_connection_scoped_sse_skips_non_object_json(payload: bytes) -> None:
     server = FakeServer()
     transport, client = _make_transport(server)
@@ -337,7 +336,7 @@ async def test_connection_sse_accepts_standard_line_endings(line_ending: str) ->
         await client.aclose()
 
 
-@pytest.mark.parametrize("layout", ["cr", "crlf-split", "mixed", "bytewise"])
+@pytest.mark.parametrize("layout", ["cr", "crlf-split", "mixed", "bytewise", "trailing-eof"])
 @pytest.mark.asyncio
 async def test_connection_sse_preserves_split_and_multiline_events(layout: str) -> None:
     """CRLF split across reads is one ending, including before a second data field."""
@@ -345,7 +344,7 @@ async def test_connection_sse_preserves_split_and_multiline_events(layout: str) 
     transport, client = _make_transport(server)
     first = {"jsonrpc": "2.0", "method": "_test/update", "params": {"text": "\u4e2d\u6587\u0085\u2028"}}
     second = {"jsonrpc": "2.0", "method": "_test/done"}
-    head = 'data: {"jsonrpc":"2.0",'
+    head = ': keepalive\nevent: message\ndata: {"jsonrpc":"2.0",'
     tail = 'data: "method":"_test/update","params":{"text":"\u4e2d\u6587\u0085\u2028"}}'
     last = "data: " + json.dumps(second)
     if layout == "cr":
@@ -362,7 +361,10 @@ async def test_connection_sse_preserves_split_and_multiline_events(layout: str) 
         ]
     elif layout == "mixed":
         chunks = [(head + "\r" + tail + "\n\r\n" + last + "\r\r").encode()]
+    elif layout == "trailing-eof":
+        chunks = [(head + "\n" + tail + "\n\n" + last + "\n").encode(), None]
     else:
+        # The byte-by-byte layout splits multibyte UTF-8 characters across reads.
         data = (head + "\r\n" + tail + "\r\r" + last + "\n\n").encode()
         chunks = [data[index : index + 1] for index in range(len(data))]
     try:

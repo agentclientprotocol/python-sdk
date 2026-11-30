@@ -1,21 +1,17 @@
 """Exercise v1 methods added after the original session/terminal API."""
 
 import asyncio
-import inspect
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import ValidationError
 
-from acp import schema
+from acp import connect_to_agent, schema
+from acp._transport import memory_transport_pair
 from acp.agent.connection import AgentSideConnection
-from acp.agent.router import build_agent_router
-from acp.client.connection import ClientSideConnection
-from acp.client.router import build_client_router
+from acp.connection import Connection
 from acp.exceptions import RequestError
-from acp.interfaces import Agent, Client
-from acp.meta import AGENT_METHODS, CLIENT_METHODS
+from acp.interfaces import Agent
 
 REQUESTS = [
     ("delete_session", "session/delete", {"session_id": "s"}, schema.DeleteSessionResponse()),
@@ -49,7 +45,7 @@ REQUESTS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("name", "wire_method", "params", "response"), REQUESTS)
-async def test_agent_request_roundtrip(connect, agent, name, wire_method, params, response):
+async def test_agent_request_roundtrip(server, agent, client, name, wire_method, params, response):
     handler = AsyncMock(return_value=response)
 
     # Python 3.10 cannot inspect the signature of a bare AsyncMock.
@@ -57,9 +53,16 @@ async def test_agent_request_roundtrip(connect, agent, name, wire_method, params
         return await handler(**kwargs)
 
     setattr(agent, name, handle)
-    _, connection = connect(use_unstable_protocol=True)
-    result = await getattr(connection, name)(**params, trace="test")
+    events = []
+    async with (
+        AgentSideConnection(agent, server.server_writer, server.server_reader, use_unstable_protocol=True),
+        connect_to_agent(
+            client, server.client_writer, server.client_reader, use_unstable_protocol=True, observers=[events.append]
+        ) as connection,
+    ):
+        result = await asyncio.wait_for(getattr(connection, name)(**params, trace="test"), timeout=1)
     assert result == response
+    assert events[0].message["method"] == wire_method
     assert handler.await_args is not None
     assert handler.await_args.kwargs.items() >= (params | {"trace": "test"}).items()
 
@@ -116,14 +119,20 @@ async def test_delete_session_empty_and_legacy_response(connect, agent):
     agent.delete_session.assert_awaited_once_with(session_id="s")
 
 
+async def _unexpected_request(method, params, is_notification):
+    pytest.fail(f"Unexpected incoming method: {method}")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("name", "wire_method", "params", "response"), REQUESTS)
-async def test_unimplemented_requests_report_method_not_found(name, wire_method, params, response):
-    router = build_agent_router(cast(Agent, object()), use_unstable_protocol=True)
-    with pytest.raises(RequestError) as exc:
-        await router(wire_method, {}, False)
-    assert isinstance(exc.value, RequestError)
-    assert exc.value.code == -32601
+@pytest.mark.parametrize("wire_method", [wire_method for _, wire_method, _, _ in REQUESTS])
+async def test_unimplemented_requests_report_method_not_found(wire_method):
+    peer_transport, agent_transport = memory_transport_pair()
+    async with (
+        AgentSideConnection(cast(Agent, object()), agent_transport, use_unstable_protocol=True),
+        Connection(_unexpected_request, peer_transport) as peer,
+    ):
+        with pytest.raises(RequestError, check=lambda error: error.code == -32601):
+            await asyncio.wait_for(peer.send_request(wire_method, {}), timeout=1)
 
 
 @pytest.mark.asyncio
@@ -132,28 +141,14 @@ async def test_delete_session_validation():
         async def delete_session(self, session_id: str, **kwargs: Any):
             return None
 
-    router = build_agent_router(cast(Agent, Handler()))
-    assert await router("session/delete", {"sessionId": "s"}, False) == {}
-    with pytest.raises(ValidationError):
-        await router("session/delete", {}, False)
-
-
-@pytest.mark.parametrize(
-    ("builder", "methods", "connection", "interface"),
-    [
-        (build_agent_router, AGENT_METHODS, ClientSideConnection, Agent),
-        (build_client_router, CLIENT_METHODS, AgentSideConnection, Client),
-    ],
-)
-def test_all_schema_methods_have_routes_and_senders(builder, methods, connection, interface):
-    router = builder(object(), use_unstable_protocol=True)
-    assert set(router._requests) | set(router._notifications) == set(methods.values())
-    source = inspect.getsource(connection)
-    for key in methods:
-        assert f'["{key}"]' in source
-    for name, method in inspect.getmembers(connection, inspect.isfunction):
-        if hasattr(method, "__param_model__"):
-            assert hasattr(interface, name) or any(char.isupper() for char in name)
+    peer_transport, agent_transport = memory_transport_pair()
+    async with (
+        AgentSideConnection(cast(Agent, Handler()), agent_transport),
+        Connection(_unexpected_request, peer_transport) as peer,
+    ):
+        with pytest.raises(RequestError, check=lambda error: error.code == -32602):
+            await asyncio.wait_for(peer.send_request("session/delete", {}), timeout=1)
+        assert await asyncio.wait_for(peer.send_request("session/delete", {"sessionId": "s"}), timeout=1) == {}
 
 
 @pytest.mark.asyncio

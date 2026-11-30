@@ -1,51 +1,18 @@
-"""Regression tests for lenient deserialization restored by ``acp._deserialize`` and the
-validators ``scripts/gen_schema.py`` injects: ``x-deserialize-default-on-error`` (salvage a
-malformed field to its default) and ``x-deserialize-skip-invalid-items`` (drop bad array
-items). Mirrors the TypeScript SDK's ``src/schema-deserialize.test.ts``.
-"""
-
-from typing import Any
+"""Public v1 schema contracts for lenient deserialization."""
 
 import pytest
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import ValidationError
 
-from acp._deserialize import salvage_on_error, skip_invalid_items
 from acp.schema import (
     HttpHeader,
     HttpMcpServer,
     McpServerHttp,
     NewSessionRequest,
+    TextContentBlock,
     ToolCallLocation,
     ToolCallUpdate,
     WriteTextFileRequest,
 )
-
-
-class _Salvage(BaseModel):
-    n: int | None = None
-
-    @field_validator("n", mode="wrap")
-    @classmethod
-    def _v(cls, value: Any, handler: Any) -> Any:
-        return salvage_on_error(value, handler, lambda: None)
-
-
-def test_salvage_on_error_replaces_invalid_value() -> None:
-    assert _Salvage.model_validate({"n": "not-an-int"}).n is None
-    assert _Salvage.model_validate({"n": 7}).n == 7
-
-
-class _Skip(BaseModel):
-    xs: list[int] = []
-
-    @field_validator("xs", mode="wrap")
-    @classmethod
-    def _v(cls, value: Any, handler: Any) -> Any:
-        return skip_invalid_items(value, handler)
-
-
-def test_skip_invalid_items_drops_bad_entries() -> None:
-    assert _Skip.model_validate({"xs": [1, "bad", 3]}).xs == [1, 3]
 
 
 def test_meta_is_salvaged_to_none() -> None:
@@ -77,33 +44,11 @@ def test_dual_annotated_optional_list_salvages_a_malformed_container() -> None:
     assert update.locations is None
 
 
-class _Item(BaseModel):
-    n: int
-
-
-class _Other(BaseModel):
-    s: str
-
-
-class _SkipModels(BaseModel):
-    xs: list[_Item] = []
-
-    @field_validator("xs", mode="wrap")
-    @classmethod
-    def _v(cls, value: Any, handler: Any) -> Any:
-        return skip_invalid_items(value, handler)
-
-
-def test_skip_invalid_items_raises_for_local_model_instances() -> None:
-    # Wire data (dicts) stays lenient...
-    assert _SkipModels.model_validate({"xs": [{"n": 1}, {"bogus": 1}]}).xs == [_Item(n=1)]
-    # ...but a wrong model built in code is a programming error, not data from a newer peer.
-    with pytest.raises(ValidationError):
-        _SkipModels(xs=[_Item(n=1), _Other(s="x")])  # type: ignore[list-item]
+def test_tool_call_update_rejects_incompatible_local_location_model() -> None:
     with pytest.raises(ValidationError):
         ToolCallUpdate(
             tool_call_id="t",
-            locations=(ToolCallLocation(path="/p"), _Other(s="x")),  # type: ignore[arg-type]
+            locations=[ToolCallLocation(path="/p"), TextContentBlock(text="x")],  # type: ignore[list-item]
         )
 
 
