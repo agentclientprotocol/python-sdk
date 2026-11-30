@@ -11,6 +11,8 @@
 
 Python SDK for building [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agents and clients, with generated Pydantic models and asyncio transports over stdio, Streamable HTTP, and WebSocket.
 
+> **ACP v2 is in Preview:** "Preview is the same stage our RFDs go through before we complete them. The work is implemented and ready for broad review. For v2, that means we think the design is settled enough to build on. If you were waiting for the Draft to stop moving before you started, this is the time to start." — [ACP v2 is available in Preview](https://agentclientprotocol.com/announcements/acp-v2-preview) · See the [Protocol v2 (Preview) guide](https://agentclientprotocol.github.io/python-sdk/experimental-v2/).
+
 ## Installation
 
 ```bash
@@ -19,7 +21,7 @@ pip install agent-client-protocol
 uv add agent-client-protocol
 ```
 
-For experimental HTTP/WebSocket transports, install the `http` extra (`pip install "agent-client-protocol[http]"`). Requires Python 3.10–3.15.
+For Streamable HTTP and WebSocket transports, install the `http` extra (`pip install "agent-client-protocol[http]"`). Requires Python 3.10–3.15.
 
 ## Quick example
 
@@ -87,11 +89,12 @@ asyncio.run(main())
 
 ## Documentation
 
-- [Quickstart](https://agentclientprotocol.github.io/python-sdk/quickstart/) — Connect your agent to Zed, Toad, Lody, or T3 Code, or drive agents programmatically.
-- [Protocol Features](https://agentclientprotocol.github.io/python-sdk/protocol-features/) — Unstable opt-in methods, session notices, stateless MCP-over-ACP, cancellation, and extensions (`schema-v1.35.0`).
+- [Quickstart](https://agentclientprotocol.github.io/python-sdk/quickstart/) — Connect an agent to Zed, Toad, Lody, or T3 Code, or drive agents from Python.
+- [Protocol Features (v1)](https://agentclientprotocol.github.io/python-sdk/protocol-features/) — Unstable opt-in methods, session notices, stateless MCP-over-ACP, cancellation, and extensions.
 - [Web Transport](https://agentclientprotocol.github.io/python-sdk/web-transport/) — Serve and consume ACP over Streamable HTTP and WebSocket (`[http]`).
-- [Experimental Protocol v2](https://agentclientprotocol.github.io/python-sdk/experimental-v2/) — Preview v2 runtime (`schema-v2.0.0-beta.4`) and dual-stack `AgentProtocolRouter`.
-- [Examples](https://github.com/agentclientprotocol/python-sdk/tree/main/examples) · [Contrib](https://agentclientprotocol.github.io/python-sdk/contrib/) · [Use Cases](https://agentclientprotocol.github.io/python-sdk/use-cases/) · [Testing](https://agentclientprotocol.github.io/python-sdk/testing/)
+- [Protocol v2 (Preview)](https://agentclientprotocol.github.io/python-sdk/experimental-v2/) — Preview v2 runtime and dual-stack `AgentProtocolRouter`.
+- [API Reference](https://agentclientprotocol.github.io/python-sdk/api-reference/) — Core entrypoints, connection classes, transports, and contrib helpers.
+- [Examples](https://github.com/agentclientprotocol/python-sdk/tree/main/examples) · [Contrib](https://agentclientprotocol.github.io/python-sdk/contrib/) · [Use Cases](https://agentclientprotocol.github.io/python-sdk/use-cases/) · [Testing](https://agentclientprotocol.github.io/python-sdk/testing/) · [Migration Guides](https://agentclientprotocol.github.io/python-sdk/migration-guide-1.x/)
 
 ## Development
 
