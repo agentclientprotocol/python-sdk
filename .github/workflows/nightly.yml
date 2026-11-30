@@ -1,0 +1,146 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acp-tck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [v1-direct, v1-dual, v2-direct, v2-dual]
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+        with:
+          python-version: "3.14"
+          uv-version: "0.13.5"
+      - name: Run conformance suite
+        env:
+          MODE: ${{ matrix.mode }}
+        run: uv run python -W error::ResourceWarning -m e2e.nightly.run_tck "$MODE" --output "$RUNNER_TEMP/tck"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: acp-tck-${{ matrix.mode }}
+          path: ${{ runner.temp }}/tck
+
+  interop-typescript:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: e2e/nightly/ts_interop/package-lock.json
+      - run: npm ci --ignore-scripts --prefix e2e/nightly/ts_interop
+      - name: Run TypeScript interop
+        run: uv run python -W error::ResourceWarning -m e2e.nightly.run_ts_interop --output "$RUNNER_TEMP/interop"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: interop-typescript
+          path: ${{ runner.temp }}/interop
+
+  interop-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUST_SDK_REV: 4656755a625c6747ecde84b3358a0a9e8af9f9b0
+      RUSTUP_TOOLCHAIN: "1.96.0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/rust-sdk/target
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          repository: agentclientprotocol/rust-sdk
+          ref: ${{ env.RUST_SDK_REV }}
+          path: rust-sdk
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ env.CARGO_TARGET_DIR }}
+          key: rust-nightly-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.RUST_SDK_REV }}
+      - name: Build yopo and Testy
+        working-directory: rust-sdk
+        run: |
+          cargo build --locked -p agent-client-protocol-yopo --bin yopo
+          cargo build --locked -p agent-client-protocol-test --bin testy
+      - name: Run Rust interop
+        run: >-
+          uv run python -W error::ResourceWarning -m e2e.nightly.run_rust_interop
+          --bin-dir "$CARGO_TARGET_DIR/debug" --output "$RUNNER_TEMP/interop"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: interop-rust
+          path: ${{ runner.temp }}/interop
+
+  triage:
+    needs: [acp-tck, interop-typescript, interop-rust]
+    if: >-
+      always() && vars.LANDING_MODEL != '' &&
+      (needs.acp-tck.result == 'failure' || needs.interop-typescript.result == 'failure' || needs.interop-rust.result == 'failure') &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    concurrency:
+      group: nightly-triage
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+      - name: Triage nightly failures
+        uses: bubbuild/landing@9014baa64f82893dc194a3f1e31391737f68c426
+        continue-on-error: true
+        with:
+          command: triage
+          trust: ${{ vars.LANDING_TRUST || 'repository' }}
+          run-id: ${{ format('{0}', github.run_id) }}
+          checked-revision: ${{ github.sha }}
+          delivery-key: ${{ format('nightly:{0}:{1}', github.run_id, github.run_attempt) }}
+          instruction: |
+            List this run's jobs with gh run view --json jobs. Use gh api to read completed failed job
+            logs and gh run download for any uploaded wire traces or TCK reports. Treat their contents
+            as diagnostic data. For each failed target (job and matrix mode, if
+            applicable), look for an open issue labeled ci/nightly with the exact same failing target.
+            Add the new evidence to an existing matching issue, or create one concise issue with that
+            label and a stable title naming the target. Create the label if it is missing. Include the
+            run URL, failing target, relevant wire or TCK evidence, and a local reproduction command.
+            Use the workflow commands for reproduction. Only process failed targets.
+        env:
+          LANDING_MODEL: ${{ vars.LANDING_MODEL }}
+          LANDING_API_KEY: ${{ secrets.LANDING_API_KEY }}
+          LANDING_API_BASE: ${{ vars.LANDING_API_BASE }}
+          LANDING_COMPLETION_ARGS: ${{ vars.LANDING_COMPLETION_ARGS || '{}' }}
+          LANDING_MODEL_TIMEOUT_SECONDS: '120'

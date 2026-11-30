@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.12.0"
+  }
+}
