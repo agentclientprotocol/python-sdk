@@ -101,7 +101,7 @@ jobs:
   triage:
     needs: [acp-tck, interop-typescript, interop-rust]
     if: >-
-      always() && vars.LANDING_MODEL != '' &&
+      always() &&
       (needs.acp-tck.result == 'failure' || needs.interop-typescript.result == 'failure' || needs.interop-rust.result == 'failure') &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -117,10 +117,22 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Check Landing configuration
+        id: landing-config
+        env:
+          LANDING_MODEL: ${{ secrets.LANDING_MODEL || vars.LANDING_MODEL }}
+        run: |
+          if [ -n "$LANDING_MODEL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        if: steps.landing-config.outputs.enabled == 'true'
         with:
           persist-credentials: false
       - name: Triage nightly failures
+        if: steps.landing-config.outputs.enabled == 'true'
         uses: bubbuild/landing@9014baa64f82893dc194a3f1e31391737f68c426
         continue-on-error: true
         with:
@@ -139,8 +151,8 @@ jobs:
             run URL, failing target, relevant wire or TCK evidence, and a local reproduction command.
             Use the workflow commands for reproduction. Only process failed targets.
         env:
-          LANDING_MODEL: ${{ vars.LANDING_MODEL }}
+          LANDING_MODEL: ${{ secrets.LANDING_MODEL || vars.LANDING_MODEL }}
           LANDING_API_KEY: ${{ secrets.LANDING_API_KEY }}
-          LANDING_API_BASE: ${{ vars.LANDING_API_BASE }}
+          LANDING_API_BASE: ${{ secrets.LANDING_API_BASE || vars.LANDING_API_BASE }}
           LANDING_COMPLETION_ARGS: ${{ vars.LANDING_COMPLETION_ARGS || '{}' }}
           LANDING_MODEL_TIMEOUT_SECONDS: '120'
