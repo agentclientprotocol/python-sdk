@@ -1,0 +1,114 @@
+{
+  "s1": [
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "s1",
+        "update": {
+          "sessionUpdate": "user_message",
+          "messageId": "u1",
+          "content": [
+            {
+              "type": "text",
+              "text": "Parse the input"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "s1",
+        "update": {
+          "sessionUpdate": "subagent_update",
+          "sessionId": "child",
+          "title": "Parser"
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "child",
+        "update": {
+          "sessionUpdate": "session_message",
+          "messageId": "m1",
+          "senderSessionId": "s1",
+          "recipientSessionId": "child"
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "child",
+        "update": {
+          "sessionUpdate": "replay_complete"
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "s1",
+        "update": {
+          "sessionUpdate": "replay_complete"
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "s1",
+        "update": {
+          "sessionUpdate": "state_update",
+          "state": "idle"
+        }
+      }
+    }
+  ],
+  "empty": [
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "empty",
+        "update": {
+          "sessionUpdate": "replay_complete"
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "empty",
+        "update": {
+          "sessionUpdate": "state_update",
+          "state": "idle"
+        }
+      }
+    }
+  ],
+  "plain": [
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "plain",
+        "update": {
+          "sessionUpdate": "state_update",
+          "state": "idle"
+        }
+      }
+    }
+  ],
+  "rejected": []
+}

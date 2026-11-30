@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -179,6 +180,81 @@ def initialize_request(protocol_version: int = v2.PROTOCOL_VERSION) -> v2.schema
         protocol_version=protocol_version,
         info=v2.schema.Implementation(name="test-client", version="1.0.0"),
     )
+
+
+@pytest.mark.asyncio
+async def test_v2_resume_replay_transcript_golden() -> None:
+    unsupported_cursor = v2.schema.OtherReplayFrom.model_validate({"type": "_cursor", "after": "u1"})
+
+    class ReplayAgent(Agent):
+        def on_connect(self, connection: v2.AgentSideConnection) -> None:
+            self.connection = connection
+
+        async def resume_session(
+            self,
+            session_id: str,
+            cwd: str,
+            replay_from: v2.schema.ReplayFromStartVariant | v2.schema.OtherReplayFrom | None = None,
+            **kwargs: Any,
+        ) -> v2.schema.ResumeSessionResponse:
+            assert cwd == "/work"
+            if isinstance(replay_from, v2.schema.OtherReplayFrom):
+                assert replay_from == unsupported_cursor
+                raise RequestError.invalid_params()
+
+            if isinstance(replay_from, v2.schema.ReplayFromStartVariant):
+                if session_id == "s1":
+                    await self.connection.session_update(
+                        session_id=session_id,
+                        update=v2.schema.UserMessageUpdate(
+                            message_id="u1", content=[v2.schema.TextContentBlock(text="Parse the input")]
+                        ),
+                    )
+                    await self.connection.session_update(
+                        session_id=session_id,
+                        update=v2.schema.SessionSubagentUpdate(session_id="child", title="Parser"),
+                    )
+                    await self.connection.session_update(
+                        session_id="child",
+                        update=v2.schema.SessionMessageUpdate(
+                            message_id="m1", sender_session_id=session_id, recipient_session_id="child"
+                        ),
+                    )
+                    await self.connection.session_update(session_id="child", update=v2.schema.SessionReplayComplete())
+                await self.connection.session_update(session_id=session_id, update=v2.schema.SessionReplayComplete())
+
+            await self.connection.session_update(session_id=session_id, update=v2.schema.IdleSessionStateUpdate())
+            return v2.schema.ResumeSessionResponse()
+
+    wire: list[dict[str, Any]] = []
+
+    def observe(event: StreamEvent) -> None:
+        if event.direction == StreamDirection.INCOMING and event.message.get("method") == "session/update":
+            wire.append(event.message)
+
+    fixture = Path(__file__).parent / "golden" / "v2" / "resume_replay_transcript.json"
+    expected = json.loads(fixture.read_text(encoding="utf-8"))
+    client_transport, agent_transport = memory_transport_pair()
+    async with (
+        v2.AgentSideConnection(ReplayAgent(), agent_transport),
+        v2.ClientSideConnection(SessionClient(), client_transport, observers=[observe]) as client,
+    ):
+        await client.initialize(v2.PROTOCOL_VERSION, initialize_request().info)
+
+        for session_id in ("s1", "empty"):
+            await client.resume_session(
+                session_id=session_id, cwd="/work", replay_from=v2.schema.ReplayFromStartVariant()
+            )
+            assert wire == expected[session_id]
+            wire.clear()
+
+        await client.resume_session(session_id="plain", cwd="/work")
+        assert wire == expected["plain"]
+        wire.clear()
+
+        with pytest.raises(RequestError, check=lambda error: error.code == -32602):
+            await client.resume_session(session_id="rejected", cwd="/work", replay_from=unsupported_cursor)
+        assert wire == expected["rejected"]
 
 
 @pytest.mark.asyncio

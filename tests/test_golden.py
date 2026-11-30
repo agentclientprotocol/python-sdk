@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
+from acp.experimental import v2
 from acp.schema import (
     AgentMessageChunk,
     AgentPlanUpdate,
@@ -32,8 +33,10 @@ from acp.schema import (
     RequestPermissionRequest,
     RequestPermissionResponse,
     ResourceContentBlock,
+    SessionNotification,
     SessionUpdateCompactionSummaryChunk,
     SessionUpdateCompactionUpdate,
+    SessionUpdateSubagentUpdate,
     SetSessionConfigOptionResponse,
     SetSessionConfigOptionSelectRequest,
     TerminalToolCallContent,
@@ -75,6 +78,7 @@ GOLDEN_CASES: dict[str, type[BaseModel]] = {
     "session_update_compaction_update": SessionUpdateCompactionUpdate,
     "session_update_config_option_update": ConfigOptionUpdate,
     "session_update_plan": AgentPlanUpdate,
+    "session_update_subagent_update": SessionUpdateSubagentUpdate,
     "session_update_tool_call": ToolCallStart,
     "session_update_tool_call_edit": ToolCallStart,
     "session_update_tool_call_locations_rawinput": ToolCallStart,
@@ -168,6 +172,7 @@ MODEL_BUILDERS: dict[str, Callable[[], BaseModel]] = {
         status="completed",
         summary=[TextContentBlock(text="Earlier context summarized.")],
     ),
+    "session_update_subagent_update": lambda: SessionUpdateSubagentUpdate(session_id="child"),
     "session_update_tool_call": lambda: ToolCallStart(
         tool_call_id="call_001",
         title="Reading configuration file",
@@ -255,6 +260,29 @@ def test_models_match_golden(name: str, builder: Callable[[], BaseModel]) -> Non
     model = builder()
     assert isinstance(model, BaseModel)
     assert _dump_model(model) == raw
+
+
+@pytest.mark.parametrize(
+    "notification",
+    [
+        SessionNotification(session_id="parent", update=SessionUpdateSubagentUpdate(session_id="child")),
+        v2.schema.UpdateSessionNotification(
+            session_id="parent", update=v2.schema.SessionSubagentUpdate(session_id="child")
+        ),
+    ],
+    ids=["v1", "v2"],
+)
+def test_parent_addressed_subagent_update_golden(
+    notification: SessionNotification | v2.schema.UpdateSessionNotification,
+) -> None:
+    wire = _dump_model(notification)
+    assert wire == {"sessionId": "parent", "update": _load_golden("session_update_subagent_update")}
+
+    decoded = type(notification).model_validate(wire)
+    assert decoded.session_id == "parent"
+    assert type(decoded.update) is type(notification.update)
+    assert isinstance(decoded.update, SessionUpdateSubagentUpdate | v2.schema.SessionSubagentUpdate)
+    assert decoded.update.session_id == "child"
 
 
 def test_generated_field_descriptions_are_introspectable() -> None:
