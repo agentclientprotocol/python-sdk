@@ -7,6 +7,7 @@ messages and extract routing keys (``id`` normalization, ``sessionId``).
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ..meta import AGENT_METHODS
@@ -80,16 +81,9 @@ def method_requires_session_header(method: str | None) -> bool:
     return method in _SESSION_SCOPED_METHODS
 
 
-def message_id_key(message_id: Any) -> str | None:
-    """Normalize a JSON-RPC ``id`` (int or str) to a stable string key.
-
-    The Python core assigns integer request ids while the wire may echo them as
-    ints or strings; routing tables must key consistently.  Returns ``None`` for
-    a missing id.
-    """
-    if message_id is None:
-        return None
-    return str(message_id)
+def message_id_key(message_id: Any) -> str:
+    """Encode a present JSON-RPC ``id`` as JSON to preserve its wire type."""
+    return json.dumps(message_id)
 
 
 def session_id_from_params(params: Any) -> str | None:
