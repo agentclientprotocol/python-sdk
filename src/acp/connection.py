@@ -12,7 +12,7 @@ from typing import Any, cast
 
 from pydantic import BaseModel, ValidationError
 
-from ._transport import NdjsonTransport, Transport
+from ._transport import NdjsonTransport, Transport, _RequestLifecycleTransport
 from .exceptions import RequestError
 from .meta import PROTOCOL_METHODS
 from .task import MessageSender, TaskSupervisor
@@ -138,10 +138,17 @@ class Connection:
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        transport = self._transport
+        lifecycle = transport if isinstance(transport, _RequestLifecycleTransport) else None
+        succeeded = False
         try:
-            await self._transport.send(payload)
+            if lifecycle is None:
+                await transport.send(payload)
+            else:
+                await lifecycle._send_local_request(payload)
             self._notify_observers(StreamDirection.OUTGOING, payload)
-            return await future
+            result = await future
+            succeeded = True
         except BaseException as exc:
             still_pending = self._pending.pop(request_id, None) is not None
             future.cancel()
@@ -149,6 +156,10 @@ class Connection:
                 # The request may already be on the wire; ask the peer to stop working on it.
                 self._send_cancel_request(request_id)
             raise
+        finally:
+            if lifecycle is not None:
+                lifecycle._on_request_finished(request_id, succeeded=succeeded)
+        return result
 
     async def send_notification(self, method: str, params: JsonValue | None = None) -> None:
         self._raise_if_unavailable()

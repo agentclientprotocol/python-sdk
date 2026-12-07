@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ._jsonrpc import decode_message, error_response
@@ -41,6 +42,16 @@ class Transport(Protocol):
     async def receive(self) -> dict[str, Any] | None: ...
 
     async def close(self) -> None: ...
+
+
+class _RequestLifecycleTransport(ABC):
+    """Transport that needs to know when a local caller accepts a reply."""
+
+    @abstractmethod
+    async def _send_local_request(self, message: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    def _on_request_finished(self, request_id: int, *, succeeded: bool) -> None: ...
 
 
 class NdjsonTransport:
