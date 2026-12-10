@@ -70,6 +70,8 @@ app = create_asgi_app(
 
 When mounting `app` inside another Starlette application, enter `acp_app.router.lifespan_context(acp_app)` from the parent lifespan so active connections close cleanly on shutdown.
 
+Each connection stream and each session stream accepts one active SSE GET. An overlapping GET for the same stream receives HTTP 409 Conflict. A new reader can attach once the existing one disconnects.
+
 ### Serving with HTTP/2
 
 HTTP/2 is recommended for Streamable HTTP so concurrent `POST` requests and SSE streams multiplex cleanly over one connection. Run `app` behind an HTTP/2-capable ASGI server such as **Hypercorn**, **Daphne**, or **Granian** (or terminate HTTP/2 at a reverse proxy); WebSocket works on any ASGI server, including Uvicorn.
