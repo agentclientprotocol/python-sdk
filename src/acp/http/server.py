@@ -154,7 +154,7 @@ class _HttpTransport:
             raise ConnectionError("Transport closed")
         session_id = session_id_from_params(message.get("params"))
         if is_response_message(message):
-            key = message_id_key(message.get("id"))
+            key = message_id_key(message["id"])
             if key == self._initialize_id and not self.initialize_response.done():
                 self.initialize_response.set_result(message)
                 return
@@ -170,8 +170,8 @@ class _HttpTransport:
         )
         await stream.push(message)
 
-    def _route_response(self, message: dict[str, Any], key: str | None) -> str | None:
-        loaded = self._pending_loads.pop(key, None) if key is not None else None
+    def _route_response(self, message: dict[str, Any], key: str) -> str | None:
+        loaded = self._pending_loads.pop(key, None)
         if loaded is not None:
             if "result" in message:
                 self._provisional_sessions.discard(loaded)
@@ -179,7 +179,7 @@ class _HttpTransport:
                 self._provisional_sessions.remove(loaded)
                 self.session_streams.pop(loaded).close()
             return None
-        session_id = self._pending_routes.pop(key, None) if key is not None else None
+        session_id = self._pending_routes.pop(key, None)
         established = session_id_from_result(message.get("result"))
         if established is not None:
             self.session_streams.setdefault(established, OutboundStream())
@@ -193,8 +193,8 @@ class _HttpTransport:
             raise ConnectionError("Transport closed")
         if "id" in message and "method" in message:
             session_id = session_id_from_params(message.get("params"))
-            key = message_id_key(message["id"])
-            if session_id is not None and key is not None:
+            if session_id is not None:
+                key = message_id_key(message["id"])
                 if message["method"] in SESSION_ATTACH_METHODS:
                     self._pending_loads[key] = session_id
                     if session_id not in self.session_streams:
@@ -280,7 +280,7 @@ class AcpServer:
 
     async def _handle_initialize(self, message: dict[str, Any]) -> Response:
         connection_id = uuid.uuid4().hex
-        transport = _HttpTransport(message.get("id"))
+        transport = _HttpTransport(message["id"])
         conn = self._connect(transport)
         self._connections[connection_id] = (conn, transport)
         # Deliver initialize to the agent and await its response so we can return

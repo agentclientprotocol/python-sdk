@@ -94,9 +94,10 @@ class _HttpStreamTransport:
         if is_initialize_request(message):
             await self._send_initialize(message)
             return
-        key = message_id_key(message.get("id"))
+        key = None
         session_id = session_id_from_message(message)
-        if message.get("method") in SESSION_ATTACH_METHODS and key is not None and session_id is not None:
+        if session_id is not None and "id" in message and message.get("method") in SESSION_ATTACH_METHODS:
+            key = message_id_key(message["id"])
             self._pending_loads[key] = session_id
         try:
             await self._send_post(message)
@@ -223,8 +224,8 @@ class _HttpStreamTransport:
     def _handle_incoming(self, message: dict[str, Any]) -> None:
         # Load and resume responses may omit sessionId; the ID is in the request.
         if is_response_message(message):
-            key = message_id_key(message.get("id"))
-            loaded = self._pending_loads.pop(key, None) if key is not None else None
+            key = message_id_key(message["id"])
+            loaded = self._pending_loads.pop(key, None)
             if loaded is not None and "result" in message:
                 self._open_stream(session_id=loaded)
         session_id = session_id_from_message(message)
