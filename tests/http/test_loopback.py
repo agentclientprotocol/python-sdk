@@ -8,11 +8,15 @@ ACP flow over both the Streamable HTTP and WebSocket transports.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
+from starlette.responses import StreamingResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from acp import RequestError, connect_to_agent
+from acp.connection import StreamDirection, StreamEvent
 from acp.http.asgi import create_asgi_app
 from acp.http.client import create_http_stream
 from acp.schema import (
@@ -115,6 +119,107 @@ async def test_http_loopback_prompt_streams_and_permission(serve_asgi) -> None:
     finally:
         await conn.close()
         await transport.close()
+
+
+def _end_first_session_sse_get(
+    app: ASGIApp, session_id: bytes, opened: asyncio.Event, finish: asyncio.Event
+) -> ASGIApp:
+    async def body() -> AsyncIterator[bytes]:
+        opened.set()
+        yield b": open\n\n"
+        await finish.wait()
+
+    async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "GET"
+            and dict(scope["headers"]).get(b"acp-session-id") == session_id
+            and not opened.is_set()
+        ):
+            # Simulate an intermediary ending this GET while the agent continues
+            # processing. The real ASGI server buffers the eventual response.
+            await StreamingResponse(body(), media_type="text/event-stream")(scope, receive, send)
+            return
+        await app(scope, receive, send)
+
+    return wrapped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["load", "resume"])
+async def test_http_session_eof_isolated_until_reattach(method: str, serve_asgi) -> None:
+    stream_a_open = asyncio.Event()
+    end_stream_a = asyncio.Event()
+    finish_prompts = asyncio.Event()
+    prompt_started = {session_id: asyncio.Event() for session_id in ("A", "B")}
+    prompt_posted = {session_id: asyncio.Event() for session_id in prompt_started}
+    posted_ids: dict[str, int] = {}
+    late_response_seen = asyncio.Event()
+
+    class Agent(TestAgent):
+        sessions = iter(("A", "B"))
+
+        async def new_session(self, **kwargs: Any) -> NewSessionResponse:
+            return NewSessionResponse(session_id=next(self.sessions))
+
+        async def resume_session(self, cwd: str, session_id: str, **kwargs: Any) -> ResumeSessionResponse:
+            return ResumeSessionResponse()
+
+        async def prompt(self, session_id: str, prompt: Any, **kwargs: Any) -> PromptResponse:
+            original_a = session_id == "A" and not prompt_started["A"].is_set()
+            prompt_started[session_id].set()
+            await finish_prompts.wait()
+            response = await super().prompt(session_id, prompt, **kwargs)
+            return PromptResponse(stop_reason="max_tokens") if original_a else response
+
+    def observe(event: StreamEvent) -> None:
+        message = event.message
+        if event.direction == StreamDirection.OUTGOING and message.get("method") == "session/prompt":
+            session_id = message["params"]["sessionId"]
+            posted_ids[session_id] = message["id"]
+            prompt_posted[session_id].set()
+        elif message.get("id") == posted_ids.get("A") and message.get("result") == {"stopReason": "max_tokens"}:
+            late_response_seen.set()
+
+    agent = Agent()
+    app = _end_first_session_sse_get(create_asgi_app(lambda _: agent), b"A", stream_a_open, end_stream_a)
+    server = await serve_asgi(app)
+    conn = connect_to_agent(TestClient(), create_http_stream(server.http_url), observers=[observe])
+    tasks: dict[str, asyncio.Task[PromptResponse]] = {}
+    try:
+        await asyncio.wait_for(conn.initialize(protocol_version=1), 5)
+        for session_id, started in prompt_started.items():
+            session = await asyncio.wait_for(conn.new_session(cwd=".", mcp_servers=[]), 5)
+            assert session.session_id == session_id
+            tasks[session_id] = asyncio.create_task(conn.prompt(session_id=session_id, prompt=[]))
+            await asyncio.wait_for(started.wait(), 5)
+            await asyncio.wait_for(prompt_posted[session_id].wait(), 5)
+        await asyncio.wait_for(stream_a_open.wait(), 5)
+        end_stream_a.set()
+
+        with pytest.raises(RequestError, match="Session SSE stream closed") as error:
+            await asyncio.wait_for(tasks["A"], 5)
+        assert isinstance(error.value, RequestError)
+        assert error.value.data == {"sessionId": "A"}
+        with pytest.raises(RequestError, match="Session SSE stream closed"):
+            await asyncio.wait_for(conn.prompt(session_id="A", prompt=[]), 5)
+        with pytest.raises(RequestError, match="Session SSE stream closed"):
+            await asyncio.wait_for(conn.fork_session(cwd=".", session_id="A"), 5)
+
+        assert (await asyncio.wait_for(conn.list_sessions(), 5)).sessions == []
+        finish_prompts.set()
+        assert (await asyncio.wait_for(tasks["B"], 5)).stop_reason == "end_turn"
+
+        reattach = conn.load_session if method == "load" else conn.resume_session
+        await asyncio.wait_for(reattach(cwd=".", session_id="A"), 5)
+        await asyncio.wait_for(late_response_seen.wait(), 5)
+        assert (await asyncio.wait_for(conn.prompt(session_id="A", prompt=[]), 5)).stop_reason == "end_turn"
+        assert [prompt.session_id for prompt in agent.prompts].count("A") == 2
+    finally:
+        end_stream_a.set()
+        finish_prompts.set()
+        await conn.close()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
 # -- WebSocket -----------------------------------------------------------------

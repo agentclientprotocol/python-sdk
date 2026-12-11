@@ -44,6 +44,8 @@ await transport.close()
 
 Both transports also support `load_session()` and `resume_session()` when advertised by the agent, streaming replay updates over the connection channel before switching to live session traffic.
 
+If a Streamable HTTP session's SSE stream ends, its requests still waiting for a response raise `RequestError`. Further requests for that session fail until `load_session()` or `resume_session()` succeeds. The agent may have already processed an in-flight prompt, so the caller decides whether to submit another prompt after reattaching.
+
 ## Server usage
 
 `create_asgi_app` creates a Starlette app serving both Streamable HTTP and WebSocket at `/acp` (or a custom `path`), instantiating one agent per connection:
