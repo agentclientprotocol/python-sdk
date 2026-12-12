@@ -340,3 +340,33 @@ async def test_overlapping_loads_preserve_successful_session_streams(
     finally:
         await connection_stream.aclose()
         await transport.close()
+
+
+@pytest.mark.asyncio
+async def test_fork_error_stays_on_connection_stream() -> None:
+    server = AcpServer(_agent_factory(_Agent()))
+    connection_id = await _initialize(server)
+    stream = server.open_stream(connection_id=connection_id, session_id=None)
+    try:
+        for request_id, method in enumerate(("session/new", "session/fork"), start=1):
+            params: dict[str, Any] = {"cwd": ".", "mcpServers": []}
+            if method == "session/fork":
+                # The agent has no fork implementation. Only the connection GET is open.
+                params["sessionId"] = "sess-1"
+            response = await server.handle_post(
+                {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+                content_type=CT_JSON,
+                connection_id=connection_id,
+                session_id=None,
+            )
+            assert response.status_code == 202
+            frame = await asyncio.wait_for(anext(stream), timeout=1)
+            reply = json.loads(frame.removeprefix(b"data: "))
+            assert reply["id"] == request_id
+            if method == "session/new":
+                assert reply["result"]["sessionId"] == "sess-1"
+            else:
+                assert reply["error"]["code"] == -32601
+    finally:
+        await stream.aclose()
+        await server.close()
