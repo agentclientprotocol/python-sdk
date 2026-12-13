@@ -150,8 +150,9 @@ class _TrackedToolCall:
             self.title = cast(str | None, title)
             kwargs["title"] = self.title
         if name is not UNSET:
-            self.name = cast(str | None, name)
-            kwargs["name"] = self.name
+            if name is not None:
+                self.name = cast(str, name)
+            kwargs["name"] = name
         if kind is not UNSET:
             self.kind = cast(ToolKind | None, kind)
             kwargs["kind"] = self.kind

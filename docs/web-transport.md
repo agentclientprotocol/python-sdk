@@ -44,7 +44,9 @@ await transport.close()
 
 Both transports also support `load_session()` and `resume_session()` when advertised by the agent, streaming replay updates over the connection channel before switching to live session traffic.
 
-If a Streamable HTTP session's SSE stream ends, its requests still waiting for a response raise `RequestError`. Further requests for that session fail until `load_session()` or `resume_session()` succeeds. The agent may have already processed an in-flight prompt, so the caller decides whether to submit another prompt after reattaching.
+On Streamable HTTP, a `session/fork` reply arrives on the connection stream, even if the fork fails. The request’s `sessionId` identifies the source session, not the reply stream.
+
+If a Streamable HTTP session's SSE stream ends, requests still waiting for a response on that stream raise `RequestError`. Further requests that need that stream fail until `load_session()` or `resume_session()` succeeds. The agent may have already processed an in-flight prompt, so the caller decides whether to submit another prompt after reattaching.
 
 ## Server usage
 
@@ -71,6 +73,8 @@ app = create_asgi_app(
 ```
 
 When mounting `app` inside another Starlette application, enter `acp_app.router.lifespan_context(acp_app)` from the parent lifespan so active connections close cleanly on shutdown.
+
+Each connection stream and each session stream accepts one active SSE GET. An overlapping GET for the same stream receives HTTP 409 Conflict. A new reader can attach once the existing one disconnects.
 
 ### Serving with HTTP/2
 

@@ -11,14 +11,17 @@ import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx2
 import pytest
 from starlette.responses import StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from acp import RequestError, connect_to_agent
+from acp._sse import parse_sse_stream
 from acp.connection import StreamDirection, StreamEvent
 from acp.http.asgi import create_asgi_app
 from acp.http.client import create_http_stream
+from acp.http.protocol import CONNECTION_ID_HEADER, CONTENT_TYPE_SSE, SESSION_ID_HEADER
 from acp.schema import (
     AgentCapabilities,
     AgentMessageChunk,
@@ -203,7 +206,8 @@ async def test_http_session_eof_isolated_until_reattach(method: str, serve_asgi)
         assert error.value.data == {"sessionId": "A"}
         with pytest.raises(RequestError, match="Session SSE stream closed"):
             await asyncio.wait_for(conn.prompt(session_id="A", prompt=[]), 5)
-        with pytest.raises(RequestError, match="Session SSE stream closed"):
+        # The agent's fork error still arrives over the connection stream.
+        with pytest.raises(RequestError, match="Method not found"):
             await asyncio.wait_for(conn.fork_session(cwd=".", session_id="A"), 5)
 
         assert (await asyncio.wait_for(conn.list_sessions(), 5)).sessions == []
@@ -220,6 +224,85 @@ async def test_http_session_eof_isolated_until_reattach(method: str, serve_asgi)
         finish_prompts.set()
         await conn.close()
         await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first_id", "second_id"), [(1, "1"), (None, "None")], ids=["integer", "null"])
+async def test_http_routes_responses_by_request_id_type(serve_asgi, first_id: int | None, second_id: str) -> None:
+    release_first = asyncio.Event()
+
+    class Agent(_LoopbackAgent):
+        async def new_session(self, cwd: str | None = None, **kwargs: Any) -> NewSessionResponse:
+            assert cwd is not None
+            return NewSessionResponse(session_id=cwd)
+
+        async def prompt(self, session_id: str, **kwargs: Any) -> PromptResponse:
+            if session_id == "first":
+                await release_first.wait()
+                return PromptResponse(stop_reason="end_turn")
+            return PromptResponse(stop_reason="max_tokens")
+
+    url = (await serve_asgi(_make_app(Agent()))).http_url
+    async with httpx2.AsyncClient(timeout=5, trust_env=False) as client:
+        response = await client.post(
+            url, json={"jsonrpc": "2.0", "id": first_id, "method": "initialize", "params": {"protocolVersion": 1}}
+        )
+        assert response.status_code == 200
+        assert response.json()["id"] == first_id
+        headers = {CONNECTION_ID_HEADER: response.headers[CONNECTION_ID_HEADER], "Accept": CONTENT_TYPE_SSE}
+        received: asyncio.Queue[tuple[str | None, dict[str, Any]]] = asyncio.Queue()
+
+        async def read_stream(session_id: str | None = None) -> None:
+            stream_headers = headers if session_id is None else {**headers, SESSION_ID_HEADER: session_id}
+            async with client.stream("GET", url, headers=stream_headers) as stream:
+                assert stream.status_code == 200
+                async for message in parse_sse_stream(stream.aiter_bytes()):
+                    received.put_nowait((session_id, message))
+
+        readers = [asyncio.create_task(read_stream())]
+        try:
+            for session_id in ("first", "second"):
+                response = await client.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": session_id,
+                        "method": "session/new",
+                        "params": {"cwd": session_id, "mcpServers": []},
+                    },
+                )
+                assert response.status_code == 202
+                source, created = await asyncio.wait_for(received.get(), timeout=5)
+                assert source is None
+                assert created["result"]["sessionId"] == session_id
+                readers.append(asyncio.create_task(read_stream(session_id)))
+
+            for request_id, session_id in ((first_id, "first"), (second_id, "second")):
+                response = await client.post(
+                    url,
+                    headers={**headers, SESSION_ID_HEADER: session_id},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "session/prompt",
+                        "params": {"sessionId": session_id, "prompt": []},
+                    },
+                )
+                assert response.status_code == 202
+
+            assert await asyncio.wait_for(received.get(), timeout=5) == (
+                "second",
+                {"jsonrpc": "2.0", "id": second_id, "result": {"stopReason": "max_tokens"}},
+            )
+            release_first.set()
+            assert await asyncio.wait_for(received.get(), timeout=5) == (
+                "first",
+                {"jsonrpc": "2.0", "id": first_id, "result": {"stopReason": "end_turn"}},
+            )
+        finally:
+            await client.delete(url, headers=headers)
+            await asyncio.wait_for(asyncio.gather(*readers), timeout=5)
 
 
 # -- WebSocket -----------------------------------------------------------------

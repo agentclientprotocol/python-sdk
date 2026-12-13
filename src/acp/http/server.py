@@ -10,6 +10,7 @@ correlated request id.
 HTTP handlers return Starlette responses directly:
 
 * :meth:`AcpServer.handle_post` — returns a Starlette response.
+* :meth:`AcpServer.handle_get` — serves a connection or session SSE stream.
 * :meth:`AcpServer.open_stream` — returns an async byte iterator of SSE frames.
 * :meth:`AcpServer.handle_delete` — terminates a connection.
 
@@ -25,7 +26,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 try:
-    from starlette.responses import JSONResponse, Response
+    from starlette.requests import ClientDisconnect
+    from starlette.responses import JSONResponse, Response, StreamingResponse
 except ImportError as exc:
     raise ImportError("The HTTP server requires the 'http' extra: pip install agent-client-protocol[http]") from exc
 
@@ -33,8 +35,10 @@ from .._jsonrpc import error_response, require_message_object
 from .._sse import serialize_sse_event, serialize_sse_keepalive
 from ..agent.connection import AgentSideConnection
 from ..exceptions import RequestError
+from ..meta import AGENT_METHODS
 from .protocol import (
     CONNECTION_ID_HEADER,
+    CONTENT_TYPE_SSE,
     SESSION_ATTACH_METHODS,
     is_initialize_request,
     is_response_message,
@@ -45,7 +49,9 @@ from .protocol import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterator
+
+    from starlette.types import Receive, Scope, Send
 
     from ..experimental.negotiation import AgentProtocolConnection, AgentProtocolRouter
     from ..interfaces import Agent
@@ -83,6 +89,7 @@ class OutboundStream:
     def __init__(self, *, capacity: int = 1024) -> None:
         self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=capacity)
         self._closed = asyncio.Event()
+        self._reader_attached = False
 
     async def push(self, message: dict[str, Any]) -> None:
         if self._closed.is_set():
@@ -125,6 +132,81 @@ class OutboundStream:
                 return
             yield message
 
+    @contextlib.contextmanager
+    def _reader_lease(self) -> Iterator[bool]:
+        # The stream is event-loop-local, so checking and setting without an await is atomic.
+        if self._reader_attached:
+            yield False
+            return
+        self._reader_attached = True
+        try:
+            yield True
+        finally:
+            self._reader_attached = False
+
+    async def _sse_frames(self) -> AsyncGenerator[bytes, None]:
+        messages = self.iterate()
+        pending: asyncio.Task[dict[str, Any]] | None = None
+        try:
+            while True:
+                if pending is None:
+                    pending = asyncio.ensure_future(messages.__anext__())
+                done, _ = await asyncio.wait({pending}, timeout=SSE_KEEPALIVE_INTERVAL_SECONDS)
+                if not done:
+                    # Idle: emit a keepalive and keep awaiting the same message.
+                    yield serialize_sse_keepalive()
+                    continue
+                try:
+                    message = pending.result()
+                except StopAsyncIteration:
+                    return
+                finally:
+                    pending = None
+                yield serialize_sse_event(message)
+        finally:
+            if pending is not None:
+                pending.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending
+            await messages.aclose()
+
+
+class _SseResponse(StreamingResponse):
+    def __init__(self, stream: OutboundStream) -> None:
+        self._stream = stream
+        self._frames = stream._sse_frames()
+        super().__init__(self._frames, media_type=CONTENT_TYPE_SSE, headers={"Cache-Control": "no-cache"})
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["method"] == "HEAD":
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        # Own the lease around the ASGI response so it is held before the headers and
+        # released even if sending the headers is cancelled before iteration starts.
+        with self._stream._reader_lease() as acquired:
+            if not acquired:
+                await JSONResponse({"error": "SSE stream already has a reader"}, status_code=409)(scope, receive, send)
+                return
+            async with contextlib.aclosing(self._frames):
+                await self._stream_until_disconnect(receive, send)
+
+    async def _stream_until_disconnect(self, receive: Receive, send: Send) -> None:
+        # Listen even on ASGI 2.4+, where Starlette only notices disconnects on send.
+        streaming = asyncio.create_task(self.stream_response(send))
+        disconnect = asyncio.create_task(self.listen_for_disconnect(receive))
+        try:
+            done, _ = await asyncio.wait((streaming, disconnect), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except OSError as error:
+            raise ClientDisconnect() from error
+        finally:
+            streaming.cancel()
+            disconnect.cancel()
+            await asyncio.gather(streaming, disconnect, return_exceptions=True)
+
 
 class _HttpTransport:
     """Receive POST messages and route agent output directly to HTTP/SSE.
@@ -154,7 +236,7 @@ class _HttpTransport:
             raise ConnectionError("Transport closed")
         session_id = session_id_from_params(message.get("params"))
         if is_response_message(message):
-            key = message_id_key(message.get("id"))
+            key = message_id_key(message["id"])
             if key == self._initialize_id and not self.initialize_response.done():
                 self.initialize_response.set_result(message)
                 return
@@ -170,8 +252,8 @@ class _HttpTransport:
         )
         await stream.push(message)
 
-    def _route_response(self, message: dict[str, Any], key: str | None) -> str | None:
-        loaded = self._pending_loads.pop(key, None) if key is not None else None
+    def _route_response(self, message: dict[str, Any], key: str) -> str | None:
+        loaded = self._pending_loads.pop(key, None)
         if loaded is not None:
             if "result" in message:
                 self._provisional_sessions.discard(loaded)
@@ -179,7 +261,7 @@ class _HttpTransport:
                 self._provisional_sessions.remove(loaded)
                 self.session_streams.pop(loaded).close()
             return None
-        session_id = self._pending_routes.pop(key, None) if key is not None else None
+        session_id = self._pending_routes.pop(key, None)
         established = session_id_from_result(message.get("result"))
         if established is not None:
             self.session_streams.setdefault(established, OutboundStream())
@@ -193,15 +275,16 @@ class _HttpTransport:
             raise ConnectionError("Transport closed")
         if "id" in message and "method" in message:
             session_id = session_id_from_params(message.get("params"))
-            key = message_id_key(message["id"])
-            if session_id is not None and key is not None:
+            if session_id is not None:
+                key = message_id_key(message["id"])
                 if message["method"] in SESSION_ATTACH_METHODS:
                     self._pending_loads[key] = session_id
                     if session_id not in self.session_streams:
                         # Allow clients to open a GET as soon as replay starts.
                         self.session_streams[session_id] = OutboundStream()
                         self._provisional_sessions.add(session_id)
-                else:
+                elif message["method"] != AGENT_METHODS["session_fork"]:
+                    # A fork names its source, not the destination for its reply.
                     self._pending_routes[key] = session_id
         self._incoming.put_nowait(dict(message))
 
@@ -280,7 +363,7 @@ class AcpServer:
 
     async def _handle_initialize(self, message: dict[str, Any]) -> Response:
         connection_id = uuid.uuid4().hex
-        transport = _HttpTransport(message.get("id"))
+        transport = _HttpTransport(message["id"])
         conn = self._connect(transport)
         self._connections[connection_id] = (conn, transport)
         # Deliver initialize to the agent and await its response so we can return
@@ -304,16 +387,28 @@ class AcpServer:
     # -- GET / SSE ----------------------------------------------------------
 
     def validate_stream(self, *, connection_id: str | None, session_id: str | None) -> Response | None:
-        """Validate a GET SSE request. Returns an error response, or None if OK."""
+        """Validate the connection and session IDs. Returns an error response, or None if OK."""
+        stream = self._resolve_stream(connection_id=connection_id, session_id=session_id)
+        return stream if isinstance(stream, Response) else None
+
+    def handle_get(self, *, connection_id: str | None, session_id: str | None) -> Response:
+        """Build the ASGI response for a connection- or session-scoped SSE request."""
+        stream = self._resolve_stream(connection_id=connection_id, session_id=session_id)
+        return stream if isinstance(stream, Response) else _SseResponse(stream)
+
+    def _resolve_stream(self, *, connection_id: str | None, session_id: str | None) -> OutboundStream | Response:
         if connection_id is None:
             return JSONResponse({"error": "Missing connection id"}, status_code=400)
         connection = self._connections.get(connection_id)
         if connection is None:
             return JSONResponse({"error": "Unknown connection id"}, status_code=404)
         _, transport = connection
-        if session_id is not None and session_id not in transport.session_streams:
+        if session_id is None:
+            return transport.connection_stream
+        stream = transport.session_streams.get(session_id)
+        if stream is None:
             return JSONResponse({"error": "Unknown session id"}, status_code=404)
-        return None
+        return stream
 
     async def open_stream(
         self,
@@ -326,36 +421,20 @@ class AcpServer:
         Emits a keepalive comment whenever the stream is idle for longer than
         :data:`SSE_KEEPALIVE_INTERVAL_SECONDS` so that idle-timeout intermediaries
         (proxies, load balancers) do not close an otherwise-healthy stream.
+
+        Raises :exc:`RuntimeError` if another reader is already attached.
         """
         connection = self._connections.get(connection_id)
         if connection is None:
             return
         _, transport = connection
         stream = transport.session_streams[session_id] if session_id is not None else transport.connection_stream
-        messages = stream.iterate()
-        pending: asyncio.Task[dict[str, Any]] | None = None
-        try:
-            while True:
-                if pending is None:
-                    pending = asyncio.ensure_future(messages.__anext__())
-                done, _ = await asyncio.wait({pending}, timeout=SSE_KEEPALIVE_INTERVAL_SECONDS)
-                if not done:
-                    # Idle: emit a keepalive and keep awaiting the same message.
-                    yield serialize_sse_keepalive()
-                    continue
-                try:
-                    message = pending.result()
-                except StopAsyncIteration:
-                    return
-                finally:
-                    pending = None
-                yield serialize_sse_event(message)
-        finally:
-            if pending is not None:
-                pending.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await pending
-            await messages.aclose()
+        with stream._reader_lease() as acquired:
+            if not acquired:
+                raise RuntimeError("SSE stream already has a reader")
+            async with contextlib.aclosing(stream._sse_frames()) as frames:
+                async for frame in frames:
+                    yield frame
 
     # -- DELETE -------------------------------------------------------------
 

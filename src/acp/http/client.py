@@ -29,6 +29,7 @@ from .._jsonrpc import error_response
 from .._sse import parse_sse_stream
 from .._transport import _RequestLifecycleTransport
 from ..exceptions import RequestError
+from ..meta import AGENT_METHODS
 from .protocol import (
     CONNECTION_ID_HEADER,
     CONTENT_TYPE_JSON,
@@ -37,6 +38,7 @@ from .protocol import (
     SESSION_ID_HEADER,
     is_initialize_request,
     is_response_message,
+    message_id_key,
     method_requires_session_header,
     session_id_from_message,
     session_id_from_params,
@@ -58,19 +60,13 @@ __all__ = ["AcpHttpStatusError", "create_http_stream"]
 _EOF = object()
 
 
-def _request_id(value: Any) -> int | str | None:
-    # Keep the wire ID's type, just as Connection does when matching responses.
-    if isinstance(value, int | str) and not isinstance(value, bool):
-        return value
-    return None
-
-
 def _session_stream_error(session_id: str) -> RequestError:
     return RequestError(-32603, "Session SSE stream closed", {"sessionId": session_id})
 
 
 @dataclass
 class _SessionRequest:
+    request_id: int | str | None
     session_id: str
     post: asyncio.Task[None] | None
     stream_closed: bool = False
@@ -113,9 +109,9 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
         self._stream_tasks: set[asyncio.Task[None]] = set()
         self._session_streams: set[str] = set()
         self._detached_sessions: set[str] = set()
-        self._pending_session_requests: dict[int | str, _SessionRequest] = {}
+        self._pending_session_requests: dict[str, _SessionRequest] = {}
         # Pending session/load and session/resume requests, keyed by request id.
-        self._pending_loads: dict[int | str, _SessionAttachment] = {}
+        self._pending_loads: dict[str, _SessionAttachment] = {}
 
     # -- Transport protocol -------------------------------------------------
 
@@ -132,20 +128,20 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
             await self._send_initialize(message)
             return
         method = message.get("method")
-        request_id = _request_id(message.get("id"))
         session_id = session_id_from_params(message.get("params"))
-        if request_id is None or session_id is None or method is None:
+        if "id" not in message or session_id is None or method is None or method == AGENT_METHODS["session_fork"]:
             await self._send_post(message)
             return
+        key = message_id_key(message["id"])
         if method not in SESSION_ATTACH_METHODS:
-            await self._send_session_request(message, request_id, session_id)
+            await self._send_session_request(message, key, session_id)
             return
 
-        self._pending_loads[request_id] = _SessionAttachment(session_id, managed_by_connection)
+        self._pending_loads[key] = _SessionAttachment(session_id, managed_by_connection)
         try:
             await self._send_post(message)
         except BaseException:
-            self._pending_loads.pop(request_id, None)
+            self._pending_loads.pop(key, None)
             raise
 
     async def receive(self) -> dict[str, Any] | None:
@@ -154,9 +150,10 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
             return None
         return item
 
-    def _on_request_finished(self, request_id: int | str, *, succeeded: bool) -> None:
-        self._pending_session_requests.pop(request_id, None)
-        attachment = self._pending_loads.pop(request_id, None)
+    def _on_request_finished(self, request_id: int | str | None, *, succeeded: bool) -> None:
+        key = message_id_key(request_id)
+        self._pending_session_requests.pop(key, None)
+        attachment = self._pending_loads.pop(key, None)
         if succeeded and attachment is not None and attachment.received_result:
             self._detached_sessions.discard(attachment.session_id)
             self._open_stream(session_id=attachment.session_id)
@@ -204,12 +201,12 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
         # Open the connection-scoped SSE stream.
         self._open_stream(session_id=None)
 
-    async def _send_session_request(self, message: dict[str, Any], request_id: int | str, session_id: str) -> None:
+    async def _send_session_request(self, message: dict[str, Any], key: str, session_id: str) -> None:
         if session_id in self._detached_sessions:
             raise _session_stream_error(session_id)
         post = asyncio.create_task(self._send_post(message))
-        pending = _SessionRequest(session_id, post)
-        self._pending_session_requests[request_id] = pending
+        pending = _SessionRequest(message["id"], session_id, post)
+        self._pending_session_requests[key] = pending
         try:
             # A child task lets EOF interrupt a stalled POST without cancelling
             # the caller. Waiting on it separately distinguishes caller cancellation.
@@ -219,14 +216,14 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
             else:
                 post.result()
         except BaseException:
-            self._pending_session_requests.pop(request_id, None)
+            self._pending_session_requests.pop(key, None)
             post.cancel()
             await asyncio.gather(post, return_exceptions=True)
             raise
         finally:
             pending.post = None
             if pending.response_received:
-                self._pending_session_requests.pop(request_id, None)
+                self._pending_session_requests.pop(key, None)
         if pending.stream_closed and not pending.response_received:
             raise _session_stream_error(session_id)
 
@@ -288,17 +285,17 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
 
         self._session_streams.discard(session_id)
         self._detached_sessions.add(session_id)
-        for request_id, pending in list(self._pending_session_requests.items()):
+        for key, pending in list(self._pending_session_requests.items()):
             if pending.session_id != session_id:
                 continue
-            del self._pending_session_requests[request_id]
+            del self._pending_session_requests[key]
             if pending.post is not None:
                 pending.stream_closed = True
                 pending.post.cancel()
             else:
                 self._inbox.put_nowait({
                     "jsonrpc": "2.0",
-                    "id": request_id,
+                    "id": pending.request_id,
                     "error": _session_stream_error(session_id).to_error_obj(),
                 })
 
@@ -309,21 +306,20 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
     def _handle_incoming(self, message: dict[str, Any]) -> None:
         # Load and resume responses may omit sessionId; the ID is in the request.
         if is_response_message(message):
-            request_id = _request_id(message.get("id"))
-            if request_id is not None:
-                pending = self._pending_session_requests.get(request_id)
-                if pending is not None and pending.post is not None:
-                    # Keep the POST interruptible until its acknowledgment arrives.
-                    pending.response_received = True
-                else:
-                    self._pending_session_requests.pop(request_id, None)
-                attachment = self._pending_loads.get(request_id)
-                if attachment is not None and attachment.received_result is None:
-                    attachment.received_result = "result" in message
-                    # Connection completes the attachment after accepting the response.
-                    # A raw Transport consumer has no separate request lifecycle.
-                    if not attachment.managed_by_connection:
-                        self._on_request_finished(request_id, succeeded=attachment.received_result)
+            key = message_id_key(message["id"])
+            pending = self._pending_session_requests.get(key)
+            if pending is not None and pending.post is not None:
+                # Keep the POST interruptible until its acknowledgment arrives.
+                pending.response_received = True
+            else:
+                self._pending_session_requests.pop(key, None)
+            attachment = self._pending_loads.get(key)
+            if attachment is not None and attachment.received_result is None:
+                attachment.received_result = "result" in message
+                # Connection completes the attachment after accepting the response.
+                # A raw Transport consumer has no separate request lifecycle.
+                if not attachment.managed_by_connection:
+                    self._on_request_finished(message["id"], succeeded=attachment.received_result)
         session_id = session_id_from_message(message)
         # Replay stays on the connection stream until load succeeds. Avoid
         # opening a session GET that a failed load would immediately tear down.
