@@ -20,6 +20,18 @@ def test_tool_call_tracker_generates_ids_and_updates():
     assert view.status == "completed"
 
 
+def test_tool_call_tracker_keeps_name_on_null_update() -> None:
+    tracker = ToolCallTracker()
+    tracker.start("external", title="Read file", name="read_file")
+
+    progress = tracker.progress("external", name=None, title="Read README")
+
+    assert progress.name is None
+    assert tracker.view("external").title == "Read README"
+    assert tracker.view("external").name == "read_file"
+    assert tracker.tool_call_model("external").name == "read_file"
+
+
 def test_tool_call_tracker_streaming_text_updates_content():
     tracker = ToolCallTracker(id_factory=lambda: "stream-id")
     tracker.start("external", title="Stream", status="in_progress")
