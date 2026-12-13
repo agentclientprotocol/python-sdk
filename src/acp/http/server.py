@@ -33,6 +33,7 @@ from .._jsonrpc import error_response, require_message_object
 from .._sse import serialize_sse_event, serialize_sse_keepalive
 from ..agent.connection import AgentSideConnection
 from ..exceptions import RequestError
+from ..meta import AGENT_METHODS
 from .protocol import (
     CONNECTION_ID_HEADER,
     SESSION_ATTACH_METHODS,
@@ -201,7 +202,8 @@ class _HttpTransport:
                         # Allow clients to open a GET as soon as replay starts.
                         self.session_streams[session_id] = OutboundStream()
                         self._provisional_sessions.add(session_id)
-                else:
+                elif message["method"] != AGENT_METHODS["session_fork"]:
+                    # A fork names its source, not the destination for its reply.
                     self._pending_routes[key] = session_id
         self._incoming.put_nowait(dict(message))
 

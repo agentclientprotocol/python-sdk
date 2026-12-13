@@ -44,6 +44,8 @@ await transport.close()
 
 Both transports also support `load_session()` and `resume_session()` when advertised by the agent, streaming replay updates over the connection channel before switching to live session traffic.
 
+On Streamable HTTP, a `session/fork` reply arrives on the connection stream, even if the fork fails. The request’s `sessionId` identifies the source session, not the reply stream.
+
 ## Server usage
 
 `create_asgi_app` creates a Starlette app serving both Streamable HTTP and WebSocket at `/acp` (or a custom `path`), instantiating one agent per connection:
