@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import httpx2
 import pytest
 from starlette.applications import Starlette
 from starlette.routing import Mount
+from starlette.types import Message
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
 from acp.http.asgi import create_asgi_app
-from acp.http.protocol import CONNECTION_ID_HEADER
+from acp.http.protocol import CONNECTION_ID_HEADER, SESSION_ID_HEADER
+from acp.schema import NewSessionResponse
 from tests.conftest import TestAgent
 
 INITIALIZE = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}
@@ -149,60 +152,140 @@ async def test_lifespan_closes_http_connections() -> None:
         assert response.status_code == 404
 
 
+@asynccontextmanager
+async def _sse_get(
+    app: Starlette,
+    headers: dict[str, str],
+    *,
+    path: str = "/acp",
+    pause_at: str | None = None,
+    spec_version: str = "2.3",
+) -> AsyncIterator[Callable[[], Awaitable[Message]]]:
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": spec_version},
+        "method": "GET",
+        "path": path,
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+    }
+    disconnect = asyncio.Event()
+    messages: asyncio.Queue[Message] = asyncio.Queue()
+
+    async def receive() -> Message:
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        messages.put_nowait(message)
+        if message["type"] == pause_at:
+            await asyncio.Event().wait()
+
+    async def next_message() -> Message:
+        return await asyncio.wait_for(messages.get(), timeout=1)
+
+    task = asyncio.create_task(app(scope, receive, send))
+    try:
+        yield next_message
+    finally:
+        disconnect.set()
+        await asyncio.wait_for(task, timeout=1)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/acp", "/rpc"])
-async def test_sse_disconnect_releases_reader_before_reopening(path: str) -> None:
+async def test_overlapping_sse_gets_are_rejected_per_stream() -> None:
+    class Agent(TestAgent):
+        async def new_session(self, cwd: str, **kwargs: Any) -> NewSessionResponse:
+            return NewSessionResponse(session_id=cwd)
+
+    app = create_asgi_app(lambda conn: Agent())
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client,
+        AsyncExitStack() as streams,
+    ):
+        initialized = await client.post("/acp", json=INITIALIZE)
+        headers = {"Accept": "text/event-stream", CONNECTION_ID_HEADER: initialized.headers[CONNECTION_ID_HEADER]}
+        connection = await streams.enter_async_context(_sse_get(app, headers))
+        assert (await connection())["status"] == 200
+        async with _sse_get(app, headers) as duplicate:
+            assert (await duplicate())["status"] == 409
+        head = await asyncio.wait_for(client.head("/acp", headers=headers), timeout=1)
+        assert head.status_code == 200
+        assert head.headers["content-type"].startswith("text/event-stream")
+        assert not head.content
+
+        for request_id, session_id in enumerate(("first", "second"), start=1):
+            created = await client.post(
+                "/acp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "session/new",
+                    "params": {"cwd": session_id, "mcpServers": []},
+                },
+            )
+            assert created.status_code == 202
+            result = json.loads((await connection())["body"].removeprefix(b"data: "))
+            assert result["result"]["sessionId"] == session_id
+
+            session_headers = {**headers, SESSION_ID_HEADER: session_id}
+            session = await streams.enter_async_context(_sse_get(app, session_headers))
+            assert (await session())["status"] == 200
+            async with _sse_get(app, session_headers) as duplicate:
+                assert (await duplicate())["status"] == 409
+
+            prompted = await client.post(
+                "/acp",
+                headers=session_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": request_id + 2,
+                    "method": "session/prompt",
+                    "params": {"sessionId": session_id, "prompt": []},
+                },
+            )
+            assert prompted.status_code == 202
+            reply = json.loads((await session())["body"].removeprefix(b"data: "))
+            assert reply["id"] == request_id + 2
+            assert reply["result"]["stopReason"] == "end_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "spec_version"), [("/acp", "2.3"), ("/rpc", "2.3"), ("/acp", "2.4")])
+@pytest.mark.parametrize("pause_at", [None, "http.response.start", "http.response.body"])
+async def test_sse_disconnect_releases_reader_before_reopening(
+    path: str, spec_version: str, pause_at: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     connections = []
 
     def factory(conn):
         connections.append(conn)
         return TestAgent()
 
+    if pause_at == "http.response.body":
+        # Suspend a keepalive send while the stream is also waiting on its queue.
+        monkeypatch.setattr("acp.http.server.SSE_KEEPALIVE_INTERVAL_SECONDS", 0.01)
+
     app = create_asgi_app(factory, path=path)
     async with app.router.lifespan_context(app):
         async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(path, json=INITIALIZE)
-        connection_id = response.headers[CONNECTION_ID_HEADER]
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0", "spec_version": "2.3"},
-            "method": "GET",
-            "path": path,
-            "root_path": "",
-            "query_string": b"",
-            "headers": [
-                (b"accept", b"text/event-stream"),
-                (CONNECTION_ID_HEADER.lower().encode(), connection_id.encode()),
-            ],
-        }
-        disconnect = asyncio.Event()
-        started = asyncio.Event()
+        headers = {"Accept": "text/event-stream", CONNECTION_ID_HEADER: response.headers[CONNECTION_ID_HEADER]}
+        async with _sse_get(app, headers, path=path, pause_at=pause_at, spec_version=spec_version) as first:
+            assert (await first())["status"] == 200
+            if pause_at == "http.response.start":
+                # The original GET is still blocked in its header send.
+                async with _sse_get(app, headers, path=path, spec_version=spec_version) as duplicate:
+                    assert (await duplicate())["status"] == 409
+            if pause_at == "http.response.body":
+                assert (await first())["body"] == b": keepalive\n\n"
 
-        async def receive() -> dict[str, Any]:
-            await disconnect.wait()
-            return {"type": "http.disconnect"}
-
-        async def send(message: dict[str, Any]) -> None:
-            if message["type"] == "http.response.start":
-                assert message["status"] == 200
-                started.set()
-
-        first = asyncio.create_task(app(scope, receive, send))
-        try:
-            await asyncio.wait_for(started.wait(), timeout=1)
-            disconnect.set()
-            await asyncio.wait_for(first, timeout=1)
-        finally:
-            first.cancel()
         # A stale reader must not consume output intended for the reopened GET.
         await connections[0].ext_notification("test", {"message": "after disconnect"})
-        disconnect.clear()
-        frames = []
-
-        async def collect(message: dict[str, Any]) -> None:
-            if message["type"] == "http.response.body" and message.get("body"):
-                frames.append(message["body"])
-                disconnect.set()
-
-        await asyncio.wait_for(app(scope, receive, collect), timeout=1)
-        assert json.loads(frames[0].removeprefix(b"data: "))["params"] == {"message": "after disconnect"}
+        async with _sse_get(app, headers, path=path, spec_version=spec_version) as reopened:
+            assert (await reopened())["status"] == 200
+            frame = (await reopened())["body"]
+            assert json.loads(frame.removeprefix(b"data: "))["params"] == {"message": "after disconnect"}

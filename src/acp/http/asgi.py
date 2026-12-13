@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket
 
@@ -79,17 +79,9 @@ async def _get(server: AcpServer, request: Request) -> Response:
     accept = request.headers.get("accept", "")
     if CONTENT_TYPE_SSE not in accept and "*/*" not in accept:
         return JSONResponse({"error": "Accept must include text/event-stream"}, status_code=406)
-    connection_id = request.headers.get(CONNECTION_ID_HEADER)
-    if connection_id is None:
-        return JSONResponse({"error": "Missing connection id"}, status_code=400)
-    session_id = request.headers.get(SESSION_ID_HEADER)
-    error = server.validate_stream(connection_id=connection_id, session_id=session_id)
-    if error is not None:
-        return error
-    return StreamingResponse(
-        server.open_stream(connection_id=connection_id, session_id=session_id),
-        media_type=CONTENT_TYPE_SSE,
-        headers={"Cache-Control": "no-cache"},
+    return server.handle_get(
+        connection_id=request.headers.get(CONNECTION_ID_HEADER),
+        session_id=request.headers.get(SESSION_ID_HEADER),
     )
 
 
