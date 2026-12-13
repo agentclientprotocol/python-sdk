@@ -95,16 +95,39 @@ async def test_initialize_creates_connection_and_returns_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_missing_connection_id_returns_400() -> None:
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}},
+        {"jsonrpc": "2.0", "method": "initialize", "params": {"protocolVersion": 1}},
+    ],
+)
+async def test_missing_connection_id_returns_400(message: dict[str, Any]) -> None:
     server = AcpServer(_agent_factory(_Agent()))
     result = await server.handle_post(
-        {"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}},
+        message,
         content_type=CT_JSON,
         connection_id=None,
         session_id=None,
     )
     assert result.status_code == 400
     await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("initialize_id", "other_id"), [(1, "1"), ("1", 1), (None, "None")])
+async def test_initialize_response_matches_request_id_type(
+    initialize_id: int | str | None, other_id: int | str
+) -> None:
+    transport = _HttpTransport(initialize_id)
+    try:
+        await transport.send({"jsonrpc": "2.0", "id": other_id, "result": {}})
+        assert not transport.initialize_response.done()
+        response = {"jsonrpc": "2.0", "id": initialize_id, "result": {"protocolVersion": 1}}
+        await transport.send(response)
+        assert transport.initialize_response.result() == response
+    finally:
+        await transport.close()
 
 
 @pytest.mark.asyncio
@@ -304,27 +327,27 @@ async def test_concurrent_session_results_and_errors_stay_on_their_streams() -> 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_succeeds", [False, True])
 @pytest.mark.parametrize("second_succeeds", [False, True])
-async def test_overlapping_loads_preserve_successful_session_streams(
+async def test_overlapping_load_and_resume_preserve_successful_session_stream(
     first_succeeds: bool, second_succeeds: bool
 ) -> None:
     transport = _HttpTransport(0)
     connection_stream = transport.connection_stream.iterate()
     try:
-        for request_id in (1, 2):
+        for method, request_id in (("session/load", 1), ("session/resume", "1")):
             await transport.deliver_to_agent({
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "method": "session/load",
+                "method": method,
                 "params": {"sessionId": "saved", "cwd": "/", "mcpServers": []},
             })
         # A client may attach its session GET before load completes.
         session_stream = transport.session_streams["saved"]
-        for request_id, succeeds in enumerate((first_succeeds, second_succeeds), start=1):
+        for request_id, succeeds in (("1", second_succeeds), (1, first_succeeds)):
             response = {"jsonrpc": "2.0", "id": request_id}
             response.update({"result": {}} if succeeds else {"error": {"code": -32000, "message": "load failed"}})
             await transport.send(response)
             assert await asyncio.wait_for(anext(connection_stream), timeout=1) == response
-            if request_id == 1:
+            if request_id == "1":
                 assert transport.session_streams["saved"] is session_stream
 
         if first_succeeds or second_succeeds:

@@ -318,6 +318,50 @@ async def test_load_opens_session_stream_from_request_id(result: Any) -> None:
         await client.aclose()
 
 
+class _StringId(str):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("load_id", "resume_id"),
+    [(1, "1"), (None, "None"), (1, _StringId("1"))],
+    ids=["integer", "null", "string-subclass"],
+)
+async def test_load_and_resume_open_their_own_session_streams(load_id: int | None, resume_id: str) -> None:
+    server = FakeServer()
+    transport, client = _make_transport(server)
+    try:
+        await transport.send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
+        await asyncio.wait_for(transport.receive(), timeout=1)
+        for method, request_id, session_id in (
+            ("session/load", load_id, "loaded"),
+            ("session/resume", resume_id, "resumed"),
+        ):
+            await transport.send({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": {"sessionId": session_id, "cwd": "/", "mcpServers": []},
+            })
+        # Omitting id must not replace the pending load with an explicit null id.
+        await transport.send({
+            "jsonrpc": "2.0",
+            "method": "session/load",
+            "params": {"sessionId": "without-id", "cwd": "/", "mcpServers": []},
+        })
+        for request_id, session_id in ((resume_id, "resumed"), (load_id, "loaded")):
+            response = {"jsonrpc": "2.0", "id": request_id, "result": {}}
+            server.push_conn(response)
+            assert await asyncio.wait_for(transport.receive(), timeout=1) == response
+            live = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id}}
+            server.push_session(session_id, live)
+            assert await asyncio.wait_for(transport.receive(), timeout=1) == live
+    finally:
+        await transport.close()
+        await client.aclose()
+
+
 @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
 @pytest.mark.asyncio
 async def test_connection_sse_accepts_standard_line_endings(line_ending: str) -> None:
