@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
@@ -287,12 +289,14 @@ async def test_invalid_post_json_rejects_request_without_losing_connection(paylo
             assert await asyncio.wait_for(connection.send_request("after", {}), timeout=1) == "ok"
 
 
-@pytest.mark.asyncio
-async def test_http_session_eof_during_post_and_cancelled_reattach() -> None:
-    server = FakeServer()
-    loads: asyncio.Queue[int] = asyncio.Queue()
-    cancellations: asyncio.Queue[int] = asyncio.Queue()
+async def _noop(method: str, params: Any, is_notification: bool) -> None:
+    pass
 
+
+@asynccontextmanager
+async def _session_connection(
+    server: FakeServer, on_post: Callable[[dict[str, Any]], Awaitable[httpx2.Response | None]]
+) -> AsyncIterator[Connection]:
     async def handle(request: httpx2.Request) -> httpx2.Response:
         response = server.handler(request)
         if request.method != "POST":
@@ -300,8 +304,67 @@ async def test_http_session_eof_during_post_and_cancelled_reattach() -> None:
         message = server.posts[-1]
         if message["method"] == "session/new":
             server.push_conn({"jsonrpc": "2.0", "id": message["id"], "result": {"sessionId": "A"}})
-        elif message["method"] == "session/prompt":
-            server.session_streams.setdefault("A", asyncio.Queue()).put_nowait(None)
+        elif message["method"] != "initialize":
+            override = await on_post(message)
+            if override is not None:
+                return override
+        return response
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+        transport = create_http_stream("http://test/acp", client=client)
+        async with Connection(_noop, transport) as conn:
+            await asyncio.wait_for(conn.send_request("initialize", {}), 1)
+            await asyncio.wait_for(conn.send_request("session/new", {}), 1)
+            yield conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", [False, True], ids=["connection-eof", "local-close"])
+async def test_http_connection_eof_interrupts_session_post(close: bool) -> None:
+    server = FakeServer()
+    posted = asyncio.Event()
+
+    async def stall(message: dict[str, Any]) -> None:
+        posted.set()
+        await asyncio.Future()
+
+    async with _session_connection(server, stall) as conn:
+        prompt = asyncio.create_task(conn.send_request("session/prompt", {"sessionId": "A"}))
+        try:
+            await asyncio.wait_for(posted.wait(), 1)
+            if close:
+                await conn.close()
+            else:
+                server.conn_stream.put_nowait(None)
+            with pytest.raises(ConnectionError, match="Connection closed"):
+                await asyncio.wait_for(prompt, 1)
+        finally:
+            prompt.cancel()
+            await asyncio.gather(prompt, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_http_session_eof_preserves_completed_post_error() -> None:
+    server = FakeServer()
+
+    async def reject(message: dict[str, Any]) -> httpx2.Response:
+        server.session_streams["A"].put_nowait(None)
+        return httpx2.Response(403)
+
+    async with _session_connection(server, reject) as conn:
+        with pytest.raises(AcpHttpStatusError, match="HTTP 403"):
+            await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
+
+
+@pytest.mark.asyncio
+async def test_http_session_eof_during_post_and_cancelled_reattach() -> None:
+    server = FakeServer()
+    loads: asyncio.Queue[int] = asyncio.Queue()
+    cancellations: asyncio.Queue[int] = asyncio.Queue()
+
+    async def on_post(message: dict[str, Any]) -> None:
+        if message["method"] == "session/prompt":
+            server.session_streams["A"].put_nowait(None)
             # EOF must settle the request even while the POST acknowledgement is stalled.
             await asyncio.Future()
         elif message["method"] == "session/load":
@@ -310,67 +373,45 @@ async def test_http_session_eof_during_post_and_cancelled_reattach() -> None:
             cancellations.put_nowait(message["params"]["requestId"])
         elif message["method"] == "session/list":
             server.push_conn({"jsonrpc": "2.0", "id": message["id"], "result": {"sessions": []}})
-        return response
 
-    async def noop(method: str, params: Any, is_notification: bool) -> None:
-        pass
+    async with _session_connection(server, on_post) as conn:
+        with pytest.raises(RequestError, match="Session SSE stream closed"):
+            await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
-        transport = create_http_stream("http://test/acp", client=client)
-        async with Connection(noop, transport) as conn:
-            await asyncio.wait_for(conn.send_request("initialize", {}), 1)
-            await asyncio.wait_for(conn.send_request("session/new", {}), 1)
-            with pytest.raises(RequestError, match="Session SSE stream closed"):
-                await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
+        load = asyncio.create_task(conn.send_request("session/load", {"sessionId": "A", "cwd": "/"}))
+        load_id = None
+        try:
+            load_id = await asyncio.wait_for(loads.get(), 1)
+        finally:
+            # Wake the reader before the cancelled task can run its cleanup.
+            server.conn_stream.put_nowait(b": keepalive\n\n")
+            load.cancel()
+            if load_id is not None:
+                # The response can race local cancellation before the cancellation POST.
+                server.push_conn({"jsonrpc": "2.0", "id": load_id, "result": {"sessionId": "A"}})
+            await asyncio.gather(load, return_exceptions=True)
+        assert load.cancelled()
+        assert await asyncio.wait_for(cancellations.get(), 1) == load_id
 
-            load = asyncio.create_task(conn.send_request("session/load", {"sessionId": "A", "cwd": "/"}))
-            load_id = None
-            try:
-                load_id = await asyncio.wait_for(loads.get(), 1)
-            finally:
-                # Wake the reader before the cancelled task can run its cleanup.
-                server.conn_stream.put_nowait(b": keepalive\n\n")
-                load.cancel()
-                if load_id is not None:
-                    # The response can race local cancellation before the cancellation POST.
-                    server.push_conn({"jsonrpc": "2.0", "id": load_id, "result": {"sessionId": "A"}})
-                await asyncio.gather(load, return_exceptions=True)
-            assert load.cancelled()
-            assert await asyncio.wait_for(cancellations.get(), 1) == load_id
-
-            # This connection-stream response follows the late load response.
-            assert await asyncio.wait_for(conn.send_request("session/list", {}), 1) == {"sessions": []}
-            with pytest.raises(RequestError, match="Session SSE stream closed"):
-                await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
-            assert [post["method"] for post in server.posts].count("session/prompt") == 1
+        # This connection-stream response follows the late load response.
+        assert await asyncio.wait_for(conn.send_request("session/list", {}), 1) == {"sessions": []}
+        with pytest.raises(RequestError, match="Session SSE stream closed"):
+            await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
+        assert [post["method"] for post in server.posts].count("session/prompt") == 1
 
 
 @pytest.mark.asyncio
 async def test_http_session_eof_preserves_response_received_before_post_acknowledgement() -> None:
     server = FakeServer()
 
-    async def handle(request: httpx2.Request) -> httpx2.Response:
-        response = server.handler(request)
-        if request.method == "POST":
-            message = server.posts[-1]
-            if message["method"] == "session/new":
-                server.push_conn({"jsonrpc": "2.0", "id": message["id"], "result": {"sessionId": "A"}})
-            elif message["method"] == "session/prompt":
-                server.push_session("A", {"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
-                server.session_streams["A"].put_nowait(None)
-                await asyncio.Future()
-        return response
+    async def reply(message: dict[str, Any]) -> None:
+        server.push_session("A", {"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
+        server.session_streams["A"].put_nowait(None)
+        await asyncio.Future()
 
-    async def noop(method: str, params: Any, is_notification: bool) -> None:
-        pass
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
-        transport = create_http_stream("http://test/acp", client=client)
-        async with Connection(noop, transport) as conn:
-            await asyncio.wait_for(conn.send_request("initialize", {}), 1)
-            await asyncio.wait_for(conn.send_request("session/new", {}), 1)
-            result = await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
-            assert result == {"stopReason": "end_turn"}
+    async with _session_connection(server, reply) as conn:
+        result = await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
+        assert result == {"stopReason": "end_turn"}
 
 
 @pytest.mark.asyncio
@@ -382,9 +423,6 @@ async def test_http_transport_wrapper_keeps_control_of_request_sending() -> None
         if request.method == "POST" and server.posts[-1]["method"] == "session/load":
             server.push_conn({"jsonrpc": "2.0", "id": server.posts[-1]["id"], "result": {}})
         return response
-
-    async def noop(method: str, params: Any, is_notification: bool) -> None:
-        pass
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
         inner = create_http_stream("http://test/acp", client=client)
@@ -404,7 +442,7 @@ async def test_http_transport_wrapper_keeps_control_of_request_sending() -> None
             async def close(self) -> None:
                 await inner.close()
 
-        async with Connection(noop, FilteredTransport()) as conn:
+        async with Connection(_noop, FilteredTransport()) as conn:
             await asyncio.wait_for(conn.send_request("initialize", {}), 1)
             with pytest.raises(RequestError, match="Method not found"):
                 await asyncio.wait_for(conn.send_request("session/load", {"sessionId": "A", "cwd": "/"}), 1)

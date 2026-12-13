@@ -162,8 +162,7 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
         if self._closed:
             return
         self._closed = True
-        self._pending_loads.clear()
-        self._pending_session_requests.clear()
+        self._clear_pending_requests()
         self._detached_sessions.clear()
         self._session_streams.clear()
         for task in list(self._stream_tasks):
@@ -208,17 +207,13 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
         pending = _SessionRequest(message["id"], session_id, post)
         self._pending_session_requests[key] = pending
         try:
-            # A child task lets EOF interrupt a stalled POST without cancelling
-            # the caller. Waiting on it separately distinguishes caller cancellation.
-            await asyncio.wait({post})
-            if pending.stream_closed:
-                await asyncio.gather(post, return_exceptions=True)
-            else:
+            # gather propagates caller cancellation but lets EOF cancel just the POST.
+            # Only a POST cancelled by stream cleanup can skip its own result.
+            await asyncio.gather(post, return_exceptions=True)
+            if not post.cancelled() or key in self._pending_session_requests:
                 post.result()
         except BaseException:
             self._pending_session_requests.pop(key, None)
-            post.cancel()
-            await asyncio.gather(post, return_exceptions=True)
             raise
         finally:
             pending.post = None
@@ -274,12 +269,19 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
         finally:
             self._on_stream_closed(session_id)
 
+    def _clear_pending_requests(self) -> None:
+        # Connection rejects the reply futures, but callers may still be awaiting POST.
+        self._pending_loads.clear()
+        for pending in self._pending_session_requests.values():
+            if pending.post is not None:
+                pending.post.cancel()
+        self._pending_session_requests.clear()
+
     def _on_stream_closed(self, session_id: str | None) -> None:
         if self._closed:
             return
         if session_id is None:
-            self._pending_loads.clear()
-            self._pending_session_requests.clear()
+            self._clear_pending_requests()
             self._inbox.put_nowait(_EOF)
             return
 
