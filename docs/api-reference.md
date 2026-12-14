@@ -12,6 +12,12 @@ Core public entrypoints for building and driving ACP agents and clients. Generat
 
 ::: acp.stdio.spawn_client_process
 
+With `listening=False`, the first `AgentSideConnection.listen()` starts the receive loop.
+Concurrent calls join the same loop, whether it started automatically or manually.
+Cancelling a call returns normally for that waiter only. Use `await connection.close()` to stop receiving
+and release all listeners without waiting for the peer to disconnect. This applies to
+both v1 and experimental v2.
+
 ::: acp.agent.connection.AgentSideConnection
     options:
       members:
