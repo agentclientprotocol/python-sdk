@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict
@@ -223,8 +223,9 @@ class ToolCallTracker:
             raw_input=raw_input,
             raw_output=raw_output,
         )
+        notification = state.to_start_model()
         self._calls[external_id] = state
-        return state.to_start_model()
+        return notification
 
     def progress(
         self,
@@ -240,8 +241,8 @@ class ToolCallTracker:
         raw_output: Any = UNSET,
     ) -> ToolCallProgress:
         """Produce a ``tool_call_update`` message and merge it into the tracker."""
-        state = self._require_call(external_id)
-        return state.update(
+        state = copy(self._require_call(external_id))
+        notification = state.update(
             title=title,
             name=name,
             kind=kind,
@@ -251,6 +252,8 @@ class ToolCallTracker:
             raw_input=raw_input,
             raw_output=raw_output,
         )
+        self._calls[external_id] = state
+        return notification
 
     def append_stream_text(
         self,
@@ -261,8 +264,10 @@ class ToolCallTracker:
         status: Any = UNSET,
     ) -> ToolCallProgress:
         """Append text to the tool call arguments/content and emit an update."""
-        state = self._require_call(external_id)
-        return state.append_stream_text(text, title=title, status=status)
+        state = copy(self._require_call(external_id))
+        notification = state.append_stream_text(text, title=title, status=status)
+        self._calls[external_id] = state
+        return notification
 
     def forget(self, external_id: str) -> None:
         """Remove a tracked tool call (e.g. after completion)."""
