@@ -34,6 +34,8 @@ class StreamDirection(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class StreamEvent:
+    """A JSON-RPC message snapshot private to one observer."""
+
     direction: StreamDirection
     message: dict[str, Any]
 
@@ -207,9 +209,12 @@ class Connection:
     def _notify_observers(self, direction: StreamDirection, message: dict[str, Any]) -> None:
         if not self._observers:
             return
+        observers = list(self._observers)
+        # A callback may also mutate the caller's original params. Copy from
+        # one stable snapshot and give it to the last observer.
         snapshot = copy.deepcopy(message)
-        event = StreamEvent(direction, snapshot)
-        for observer in list(self._observers):
+        for index, observer in enumerate(observers):
+            event = StreamEvent(direction, snapshot if index == len(observers) - 1 else copy.deepcopy(snapshot))
             try:
                 result = observer(event)
             except Exception:
