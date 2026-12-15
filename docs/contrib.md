@@ -2,6 +2,8 @@
 
 > **Experimental.** Modules under `acp.contrib` package opt-in stateful helpers for common client and agent workflows. Their APIs may evolve across releases.
 
+Both the tracker view and the session snapshot distinguish tool collections that have not been supplied (`None`) from `content` or `locations` explicitly cleared with an empty list (`()`).
+
 ## Available helpers
 
 - **`acp.contrib.session_state.SessionAccumulator`** — aggregates incoming `SessionNotification` updates into immutable `SessionSnapshot` models for UI rendering.
