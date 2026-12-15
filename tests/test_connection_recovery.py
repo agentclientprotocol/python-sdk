@@ -202,3 +202,21 @@ async def test_eager_listener_owns_receiver_before_dispatching_buffered_messages
             await peer.close()
             listener.cancel()
             await asyncio.gather(listener, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_memory_transport_snapshots_each_notification_at_send() -> None:
+    local, peer = memory_transport_pair()
+    chunk = {"type": "text", "text": "first"}
+    params: dict[str, Any] = {"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk", "content": chunk}}
+    async with Connection(_summarize, local, listening=False) as conn:
+        await conn.send_notification("session/update", params)
+        chunk["text"] = "second"
+        await conn.send_notification("session/update", params)
+
+        first = await peer.receive()
+        second = await peer.receive()
+        assert first is not None and second is not None
+        assert first["params"]["update"]["content"]["text"] == "first"
+        assert second["params"]["update"]["content"]["text"] == "second"
+    await peer.close()
