@@ -82,18 +82,21 @@ class Connection:
             self._transport = NdjsonTransport(reader, sender, receive_timeout=receive_timeout)
         self._observers: list[StreamObserver] = list(observers or [])
         self._recv_task: asyncio.Task[Any] | None = None
+        self._recv_done = asyncio.Event()
         if listening:
             self.start_listening()
 
     def start_listening(self) -> None:
         """Start the background receive loop."""
-        if self._recv_task is not None:
+        if self._closed or self._recv_task is not None:
             return
         self._recv_task = self._tasks.create(
             self._receive_loop(),
             name="acp.Connection.receive",
             on_error=self._on_receive_error,
         )
+        # Also wake listeners if the receiver fails or is cancelled before EOF.
+        self._recv_task.add_done_callback(lambda _: self._recv_done.set())
 
     async def close(self) -> None:
         """Stop receiving and cancel other in-flight tasks.
@@ -111,15 +114,18 @@ class Connection:
             await self._tasks.shutdown()
 
     async def main_loop(self) -> None:
-        if self._recv_task is not None:
-            await self._recv_task
+        """Start or join the connection's single receive loop."""
+        self.start_listening()
+        if self._recv_task is None:
             return
         try:
-            await self._receive_loop()
-        except Exception as exc:
-            _logger.exception("Connection main loop failed", exc_info=exc)
-            self._on_receive_error(None, exc)  # type: ignore[arg-type]
-            raise
+            # Cancelling a listener must not cancel the shared receiver.
+            await self._recv_done.wait()
+            self._recv_task.result()
+        except asyncio.CancelledError:
+            # Match the receive loop's normal return on cancellation, including
+            # when close() cancels the receiver before its first step.
+            return
 
     async def __aenter__(self) -> Connection:
         return self
@@ -169,6 +175,10 @@ class Connection:
 
     async def _receive_loop(self) -> None:
         try:
+            # An eager task factory can run buffered callbacks inline before
+            # start_listening() registers the receiver with the supervisor.
+            if self._recv_task is None:
+                await asyncio.sleep(0)
             while True:
                 message = await self._transport.receive()
                 if message is None:
@@ -180,6 +190,9 @@ class Connection:
         except asyncio.TimeoutError:
             raise RequestError.internal_error({"details": "Agent timeout"}) from None
         self._disconnect()
+        # Signal EOF here, not one callback later: run_agent needs to start
+        # closing stdio before queued responses can fill an unread pipe.
+        self._recv_done.set()
 
     def _process_message(self, message: dict[str, Any]) -> None:
         method = message.get("method")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ._jsonrpc import decode_message, error_response
@@ -133,7 +134,7 @@ class _MemoryTransport:
     async def send(self, message: dict[str, Any]) -> None:
         if self._closed:
             raise ConnectionError("Transport closed")
-        await self._outbox.put(dict(message))
+        await self._outbox.put(deepcopy(message))
 
     async def receive(self) -> dict[str, Any] | None:
         return await self._inbox.get()
@@ -149,8 +150,8 @@ class _MemoryTransport:
 def memory_transport_pair() -> tuple[Transport, Transport]:
     """Return two linked in-memory transports.
 
-    A message ``send`` on one end becomes available via ``receive`` on the
-    other. Closing an end enqueues an EOF (``None``) for its peer.
+    Each ``send`` queues a snapshot of the message, including nested values,
+    for the peer to ``receive``. Closing an end enqueues an EOF (``None``) for its peer.
     """
     a_to_b: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
     b_to_a: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()

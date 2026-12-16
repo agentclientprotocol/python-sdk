@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import pytest
 
+from acp.contrib.session_state import SessionAccumulator
 from acp.contrib.tool_calls import ToolCallTracker
-from acp.schema import ContentToolCallContent, TextContentBlock, ToolCallProgress
+from acp.schema import ContentToolCallContent, SessionNotification, TextContentBlock, ToolCallLocation, ToolCallProgress
 
 
 def test_tool_call_tracker_generates_ids_and_updates():
@@ -85,3 +86,31 @@ def test_tracker_progress_can_clear_raw_payloads() -> None:
     assert progress.raw_output is None
     assert tracker.view("external").raw_input is None
     assert tracker.view("external").raw_output is None
+
+
+def test_tracker_and_snapshot_distinguish_cleared_tool_collections_from_omitted() -> None:
+    tracker = ToolCallTracker(id_factory=lambda: "call")
+    accumulator = SessionAccumulator()
+
+    start = tracker.start("external", title="Read file")
+    snapshot = accumulator.apply(SessionNotification(session_id="s", update=start))
+    for view in (tracker.view("external"), snapshot.tool_calls["call"]):
+        assert view.content is None
+        assert view.locations is None
+
+    populated = tracker.progress(
+        "external",
+        content=[ContentToolCallContent(content=TextContentBlock(text="Working"))],
+        locations=[ToolCallLocation(path="/workspace/input.txt")],
+    )
+    before = accumulator.apply(SessionNotification(session_id="s", update=populated))
+    cleared = tracker.progress("external", content=[], locations=[])
+    accumulator.apply(SessionNotification(session_id="s", update=cleared))
+    done = tracker.progress("external", status="completed")
+    after = accumulator.apply(SessionNotification(session_id="s", update=done))
+
+    assert before.tool_calls["call"].content
+    assert before.tool_calls["call"].locations
+    for view in (tracker.view("external"), after.tool_calls["call"]):
+        assert view.content == ()
+        assert view.locations == ()

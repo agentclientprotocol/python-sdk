@@ -97,7 +97,10 @@ async def parse_sse_stream(
             elif not line.startswith(":"):
                 _append_field(line, data_lines)
 
-    decoder.decode(b"", final=True)
+    buffer += decoder.decode(b"", final=True)
+    # A stream can end mid-line; keep that final field instead of dropping it.
+    if buffer and not buffer.startswith(":"):
+        _append_field(buffer.rstrip("\r"), data_lines)
 
     # Flush a trailing event with no terminating blank line.
     event = await _decode_event(data_lines, on_error)
