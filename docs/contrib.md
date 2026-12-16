@@ -12,13 +12,58 @@ Both the tracker view and the session snapshot distinguish tool collections that
 
 ## `SessionAccumulator` (`acp.contrib.session_state`)
 
-Feed raw `SessionNotification` events into one accumulator per UI controller and render from immutable snapshots:
+Feed raw `SessionNotification` events into one accumulator per active session and render from immutable snapshots:
 
 - `apply(notification)` merges message chunks, plan updates, mode/config changes, and `tool_call` / `tool_call_update` payloads (including out-of-order updates).
 - `snapshot()` returns an immutable `SessionSnapshot` Pydantic model with copied tool input/output payloads.
 - Each tool call snapshot includes the optional programmatic `name`. An update that omits the name or sets it to `null` leaves the previous name unchanged.
 - `subscribe(callback)` pushes updated snapshots to subscribers whenever state changes.
 - `auto_reset_on_session_change` resets accumulated state automatically when a new `session_id` arrives.
+
+### Keep interleaved sessions separate
+
+By default, switching session IDs resets the accumulator. Setting
+`auto_reset_on_session_change=False` rejects a different ID instead of retaining
+both sessions. If one client displays multiple sessions, route each notification
+by session ID before applying it:
+
+```python
+from collections import defaultdict
+
+from acp.contrib import SessionAccumulator
+from acp.schema import SessionNotification, ToolCallProgress, ToolCallStart
+
+sessions = defaultdict(SessionAccumulator)
+
+
+def receive(event: SessionNotification) -> None:
+    sessions[event.session_id].apply(event)
+
+
+# The same tool call ID can appear in different sessions.
+for session_id, title in [("a", "Read README"), ("b", "List files")]:
+    receive(
+        SessionNotification(
+            session_id=session_id,
+            update=ToolCallStart(tool_call_id="1", title=title, status="in_progress"),
+        )
+    )
+
+receive(
+    SessionNotification(
+        session_id="a",
+        update=ToolCallProgress(tool_call_id="1", status="completed"),
+    )
+)
+
+first = sessions["a"].snapshot().tool_calls["1"]
+second = sessions["b"].snapshot().tool_calls["1"]
+assert (first.title, first.status) == ("Read README", "completed")
+assert (second.title, second.status) == ("List files", "in_progress")
+```
+
+Keep this mapping local to the connection. When a session closes, remove its
+entry with `sessions.pop(session_id, None)` to release its accumulated history.
 
 ## `ToolCallTracker` and `PermissionBroker` (`acp.contrib.tool_calls`, `acp.contrib.permissions`)
 
