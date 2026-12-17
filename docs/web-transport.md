@@ -46,6 +46,8 @@ Both transports also support `load_session()` and `resume_session()` when advert
 
 On Streamable HTTP, a `session/fork` reply arrives on the connection stream, even if the fork fails. The request’s `sessionId` identifies the source session, not the reply stream.
 
+If a Streamable HTTP session's SSE stream ends, requests still waiting for a response on that stream raise `RequestError`. Further requests that need that stream fail until `load_session()` or `resume_session()` succeeds. The agent may have already processed an in-flight prompt, so the caller decides whether to submit another prompt after reattaching.
+
 ## Server usage
 
 `create_asgi_app` creates a Starlette app serving both Streamable HTTP and WebSocket at `/acp` (or a custom `path`), instantiating one agent per connection:
