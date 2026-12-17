@@ -116,13 +116,21 @@ jobs:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-python-env
-      - name: Upgrade runtime and HTTP dependencies
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: "0.6.14"
+          enable-cache: "true"
+      - name: Sync latest dependencies within declared bounds
         run: |
-          uv pip install --upgrade pydantic pydantic-core httpx2 websockets starlette uvicorn pytest-timeout
+          uv sync --all-extras --all-groups --upgrade
           uv pip show pydantic pydantic-core httpx2 websockets starlette uvicorn
       - name: Run test suite against latest dependencies
-        run: uv run --no-sync python -X faulthandler -m pytest -q --tb=short --timeout=60 --timeout-method=thread
+        run: >-
+          uv run --no-sync --with pytest-timeout
+          python -X faulthandler -m pytest -q --tb=short --timeout=60 --timeout-method=thread
 
   triage:
     needs: [acp-tck, interop-typescript, interop-rust, deps-drift]
