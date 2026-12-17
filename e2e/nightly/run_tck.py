@@ -12,7 +12,7 @@ from e2e.nightly.wire_recorder import HERE, PYTHON, check_exit, check_stderr, re
 TCK = "git+https://github.com/agentclientprotocol/acp-tck@v0.5.0"
 
 
-def run(mode: str, output: Path) -> None:
+def run(mode: str, output: Path, tck: str = TCK) -> None:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     # Keep launches from earlier runs available without including them in this audit.
@@ -25,7 +25,7 @@ def run(mode: str, output: Path) -> None:
             [  # noqa: S607
                 "uvx",
                 "--from",
-                TCK,
+                tck,
                 "acp-tck",
                 "--protocol-version",
                 version,
@@ -59,5 +59,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=MODES)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--tck", default=TCK, help="uvx --from spec for acp-tck")
     args = parser.parse_args()
-    run(args.mode, args.output)
+    run(args.mode, args.output, tck=args.tck)
