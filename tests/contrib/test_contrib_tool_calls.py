@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from acp.contrib.session_state import SessionAccumulator
 from acp.contrib.tool_calls import ToolCallTracker
@@ -19,6 +20,50 @@ def test_tool_call_tracker_generates_ids_and_updates():
     view = tracker.view("external")
     assert view.name == "terminal"
     assert view.status == "completed"
+
+
+def test_rejected_progress_preserves_tracked_call() -> None:
+    tracker = ToolCallTracker()
+    tracker.start("external", title="Read file")
+    before = tracker.view("external")
+
+    with pytest.raises(ValidationError):
+        tracker.progress("external", title="Reading text", content=[TextContentBlock(text="line")])
+
+    assert tracker.view("external") == before
+    assert tracker.tool_call_model("external").title == "Read file"
+    assert tracker.progress("external", status="completed").status == "completed"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_rejected_start_preserves_registration(existing: bool) -> None:
+    tracker = ToolCallTracker()
+    start = tracker.start("external", title="Original") if existing else None
+
+    with pytest.raises(ValidationError):
+        tracker.start("external", title="Replacement", content=[TextContentBlock(text="line")])
+
+    if start is not None:
+        assert tracker.view("external").tool_call_id == start.tool_call_id
+    else:
+        with pytest.raises(KeyError):
+            tracker.view("external")
+
+
+def test_retry_stream_chunk_after_rejected_update() -> None:
+    tracker = ToolCallTracker()
+    tracker.start("external", title="Stream")
+    tracker.append_stream_text("external", "hello")
+
+    with pytest.raises(ValidationError):
+        tracker.append_stream_text("external", " world", title=TextContentBlock(text="Stream"))
+
+    update = tracker.append_stream_text("external", " world", title="Stream")
+    assert update.content is not None
+    block = update.content[0]
+    assert isinstance(block, ContentToolCallContent)
+    assert isinstance(block.content, TextContentBlock)
+    assert block.content.text == "hello world"
 
 
 def test_tool_call_tracker_keeps_name_on_null_update() -> None:
