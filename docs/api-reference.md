@@ -18,6 +18,11 @@ Cancelling a call returns normally for that waiter only. Use `await connection.c
 and release all listeners without waiting for the peer to disconnect. This applies to
 both v1 and experimental v2.
 
+Each stream observer registered through `observers=` or `Connection.add_observer()`
+receives its own snapshot of the incoming or outgoing JSON-RPC message. For example,
+redacting a nested field in one observer's `event.message` leaves the original
+message and other observers' snapshots unchanged.
+
 ::: acp.agent.connection.AgentSideConnection
     options:
       members:

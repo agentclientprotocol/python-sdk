@@ -29,7 +29,7 @@ from acp import (
     WriteTextFileResponse,
     spawn_agent_process,
 )
-from acp.connection import Connection
+from acp.connection import Connection, StreamDirection, StreamEvent
 from acp.core import AgentSideConnection, ClientSideConnection
 from acp.exceptions import RequestError
 from acp.schema import (
@@ -968,6 +968,36 @@ async def test_connection_init_under_eager_task_factory(server):
 
 async def _response_handler(method: str, params: Any, is_notification: bool) -> None:
     return None
+
+
+@pytest.mark.asyncio
+async def test_stream_observers_receive_independent_messages(server) -> None:
+    payload = {"text": "hello"}
+    recorded: list[StreamEvent] = []
+    redacted: list[StreamEvent] = []
+
+    def redact(event: StreamEvent) -> None:
+        key = "params" if event.direction == StreamDirection.OUTGOING else "result"
+        event.message[key]["text"] = "[redacted]"
+        if event.direction == StreamDirection.OUTGOING:
+            payload["text"] = "next"
+        redacted.append(event)
+
+    async def echo(method: str, params: Any, is_notification: bool) -> Any:
+        return params
+
+    async with (
+        Connection(echo, server.server_writer, server.server_reader),
+        Connection(_response_handler, server.client_writer, server.client_reader, observers=[redact]) as conn,
+    ):
+        conn.add_observer(recorded.append)
+        result = await asyncio.wait_for(conn.send_request("echo", payload), timeout=1)
+
+    assert result == {"text": "hello"}
+    for events, expected in [(redacted, "[redacted]"), (recorded, "hello")]:
+        request, response = events
+        assert request.message["params"]["text"] == expected
+        assert response.message["result"]["text"] == expected
 
 
 @pytest.mark.asyncio
