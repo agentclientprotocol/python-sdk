@@ -43,7 +43,10 @@ class _WebSocketTransport:
     async def send(self, message: dict[str, Any]) -> None:
         if self._closed:
             raise ConnectionError("Transport closed")
-        await self._ws.send(json.dumps(message, separators=(",", ":")))
+        try:
+            await self._ws.send(json.dumps(message, separators=(",", ":")))
+        except websockets.ConnectionClosed as exc:
+            raise ConnectionError("Transport closed") from exc
 
     async def receive(self) -> dict[str, Any] | None:
         while True:

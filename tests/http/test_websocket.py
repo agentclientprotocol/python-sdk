@@ -75,6 +75,54 @@ async def test_client_transport_receive_returns_none_on_close() -> None:
 
 
 @pytest.mark.asyncio
+async def test_client_transport_send_raises_connection_error_after_server_close() -> None:
+    async def close_immediately(ws: Any) -> None:
+        await ws.close()
+
+    async with serve(close_immediately, "localhost", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        transport = await create_websocket_stream(f"ws://localhost:{port}")
+        try:
+            assert await asyncio.wait_for(transport.receive(), timeout=1) is None
+            with pytest.raises(ConnectionError):
+                await transport.send({"jsonrpc": "2.0", "method": "ping", "params": {}})
+        finally:
+            await transport.close()
+
+
+@pytest.mark.asyncio
+async def test_client_drops_response_quietly_when_server_closed_during_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from acp.connection import Connection
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(method: str, params: Any, is_notification: bool) -> dict[str, Any]:
+        started.set()
+        await release.wait()
+        return {}
+
+    async def request_then_close(ws: Any) -> None:
+        await ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "probe", "params": {}}))
+        await started.wait()
+        await ws.close()
+
+    async with serve(request_then_close, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        transport = await create_websocket_stream(f"ws://127.0.0.1:{port}")
+        async with Connection(handler, transport) as conn:
+            await asyncio.wait_for(conn.main_loop(), timeout=1)
+            with caplog.at_level(logging.ERROR, logger="acp.connection"):
+                release.set()
+                for _ in range(10):
+                    await asyncio.sleep(0)
+
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+@pytest.mark.asyncio
 async def test_client_transport_ignores_binary_frames() -> None:
     async def send_binary_then_text(ws: Any) -> None:
         await ws.send(b"\x00\x01")
