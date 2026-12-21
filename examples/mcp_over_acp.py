@@ -25,7 +25,7 @@ class EchoProvider:
         self, server_id: str, request_id: str, method: str, params: dict[str, Any] | None = None, **kwargs: Any
     ) -> MessageMcpResponse:
         if server_id != "echo":
-            raise RequestError(-33001, "Server registration unavailable")
+            raise RequestError(-32002, "Server registration unavailable")
         params = params or {}
         meta = params.get("_meta")
         if not isinstance(meta, dict) or not isinstance(meta.get("io.modelcontextprotocol/protocolVersion"), str):
