@@ -27,30 +27,7 @@ class SessionClient:
     async def session_update(
         self,
         session_id: str,
-        update: v2.schema.UserMessageChunk
-        | v2.schema.UserMessageUpdate
-        | v2.schema.AgentMessageChunk
-        | v2.schema.AgentMessageUpdate
-        | v2.schema.AgentThoughtChunk
-        | v2.schema.AgentThoughtUpdate
-        | v2.schema.ToolCallContentChunkUpdate
-        | v2.schema.SessionToolCallUpdate
-        | v2.schema.SessionTerminalUpdate
-        | v2.schema.SessionTerminalOutputChunk
-        | v2.schema.SessionPlanUpdate
-        | v2.schema.SessionPlanRemovedUpdate
-        | v2.schema.AvailableCommandsUpdate
-        | v2.schema.ConfigOptionUpdate
-        | v2.schema.SessionInfoUpdate
-        | v2.schema.UsageUpdate
-        | v2.schema.SessionNotice
-        | v2.schema.SessionCompactionUpdate
-        | v2.schema.SessionCompactionSummaryChunk
-        | v2.schema.OtherSessionUpdate
-        | v2.schema.RunningSessionStateUpdate
-        | v2.schema.IdleSessionStateUpdate
-        | v2.schema.RequiresActionSessionStateUpdate
-        | v2.schema.OtherSessionStateUpdate,
+        update: v2.schema.SessionUpdate,
         **kwargs: Any,
     ) -> None:
         notification = v2.schema.UpdateSessionNotification(session_id=session_id, update=update, **kwargs)
@@ -1382,3 +1359,126 @@ async def test_client_requires_explicit_tags_in_wire_notifications_and_responses
         request = await asyncio.wait_for(peer.receive(), timeout=2)
         await peer.send({"jsonrpc": "2.0", "id": request["id"], "result": {"status": "open", "state": {}}})
         assert (await asyncio.wait_for(status, timeout=2)).state is None
+
+
+@pytest.mark.asyncio
+async def test_beta8_quota_rewind_and_token_usage_round_trip() -> None:
+    received: list[tuple[str, dict[str, Any]]] = []
+    quota_updates: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    sample_pool = v2.schema.QuotaPool(
+        pool_id="plan",
+        label="Plan usage",
+        url="https://example.com/usage",  # type: ignore[arg-type]
+        state="available",
+        meters=[
+            v2.schema.QuotaMeter(
+                meter_id="5h",
+                used_percent=25.0,
+                resets_at="2026-12-22T00:00:00Z",  # type: ignore[arg-type]
+                status="ok",
+            )
+        ],
+    )
+
+    class Beta8Agent(Agent):
+        def on_connect(self, connection: v2.AgentSideConnection) -> None:
+            self.connection = connection
+
+        async def quota_status(self, **kwargs: Any) -> v2.schema.QuotaStatusResponse:
+            received.append(("quota_status", kwargs))
+            return v2.schema.QuotaStatusResponse(pools=[sample_pool])
+
+        async def rewind_session(self, session_id: str, cursor_id: str, **kwargs: Any) -> None:
+            received.append(("rewind_session", {"session_id": session_id, "cursor_id": cursor_id, **kwargs}))
+            await self.connection.session_update(
+                session_id=session_id,
+                update=v2.schema.SessionRewoundUpdate(cursor_id=cursor_id),
+            )
+
+    class Beta8Client(SessionClient):
+        async def quota_status_update(self, pools: list[v2.schema.QuotaPool], **kwargs: Any) -> None:
+            await quota_updates.put({"pools": pools, **kwargs})
+
+    client_transport, agent_transport = memory_transport_pair()
+    client = Beta8Client()
+    async with (
+        v2.AgentSideConnection(Beta8Agent(), agent_transport) as agent_connection,
+        v2.ClientSideConnection(client, client_transport) as client_connection,
+    ):
+        await client_connection.initialize(v2.PROTOCOL_VERSION, initialize_request().info)
+
+        quota = await client_connection.quota_status(trace="q")
+        assert quota.pools == [sample_pool]
+
+        rewind = await client_connection.rewind_session("s-1", "cursor-1", trace="r")
+        assert isinstance(rewind, v2.schema.RewindSessionResponse)
+        rewound_update = await asyncio.wait_for(client.updates.get(), timeout=1)
+        assert isinstance(rewound_update.update, v2.schema.SessionRewoundUpdate)
+        assert rewound_update.update.cursor_id == "cursor-1"
+
+        await agent_connection.quota_status_update(pools=[sample_pool], trace="qu")
+        assert await asyncio.wait_for(quota_updates.get(), timeout=1) == {"pools": [sample_pool], "trace": "qu"}
+
+        await agent_connection.session_update(
+            session_id="s-1",
+            update=v2.schema.TokenUsageUpdate(usage=v2.schema.Usage(total_tokens=42), model="claude-sonnet-4-5"),
+        )
+        token_update = await asyncio.wait_for(client.updates.get(), timeout=1)
+        assert isinstance(token_update.update, v2.schema.TokenUsageUpdate)
+        assert token_update.update.usage.total_tokens == 42
+        assert token_update.update.model == "claude-sonnet-4-5"
+
+        await agent_connection.session_update(
+            session_id="s-1",
+            update=v2.schema.UsageUpdate(used=None, cumulative_usage=v2.schema.CumulativeUsage(total_tokens=42)),
+        )
+        usage_update = await asyncio.wait_for(client.updates.get(), timeout=1)
+        assert isinstance(usage_update.update, v2.schema.UsageUpdate)
+        assert usage_update.update.model_dump(mode="json", by_alias=True, exclude_unset=True) == {
+            "sessionUpdate": "usage_update",
+            "used": None,
+            "cumulativeUsage": {"totalTokens": 42},
+        }
+
+    assert received == [
+        ("quota_status", {"trace": "q"}),
+        ("rewind_session", {"session_id": "s-1", "cursor_id": "cursor-1", "trace": "r"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_quota_status_accepts_omitted_and_null_params() -> None:
+    calls = 0
+
+    class QuotaAgent(Agent):
+        async def quota_status(self, **kwargs: Any) -> v2.schema.QuotaStatusResponse:
+            nonlocal calls
+            calls += 1
+            return v2.schema.QuotaStatusResponse(pools=[])
+
+    client_transport, agent_transport = memory_transport_pair()
+    async with v2.AgentSideConnection(QuotaAgent(), agent_transport):
+        await client_transport.send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": 2, "info": {"name": "raw", "version": "1.0.0"}},
+        })
+        await asyncio.wait_for(client_transport.receive(), timeout=2)
+
+        await client_transport.send({"jsonrpc": "2.0", "id": 2, "method": "quota/status"})
+        assert await asyncio.wait_for(client_transport.receive(), timeout=2) == {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {"pools": []},
+        }
+
+        await client_transport.send({"jsonrpc": "2.0", "id": 3, "method": "quota/status", "params": None})
+        assert await asyncio.wait_for(client_transport.receive(), timeout=2) == {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {"pools": []},
+        }
+
+    assert calls == 2

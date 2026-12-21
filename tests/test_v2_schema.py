@@ -2,6 +2,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from acp import WIRE_VALIDATION_CONTEXT
+from acp.exceptions import RequestError
 from acp.experimental.v2 import PROTOCOL_VERSION, schema
 from acp.experimental.v2._params import build_request
 from acp.experimental.v2.interfaces import CreateElicitationRequest
@@ -397,6 +398,21 @@ def test_local_validation_rejects_invalid_v2_fields_and_outgoing_builders() -> N
             {},
         )
 
+    with pytest.raises(ValidationError):
+        schema.QuotaPool(pool_id="plan", meters=[{"bogus": 1}])  # type: ignore[list-item]
+
+    with pytest.raises(ValidationError):
+        schema.QuotaPool(pool_id="plan", meters=[], url="not-a-uri")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        schema.QuotaMeter(meter_id="m", resets_at="not-a-datetime")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        schema.Usage(total_tokens=10, input_tokens=-1)
+
+    with pytest.raises(ValidationError):
+        schema.CumulativeUsage(total_tokens=10, models=[{"bogus": 1}])  # type: ignore[list-item]
+
     salvaged_location = schema.ToolCallLocation.model_validate(
         {"path": "/p", "line": 0}, context=WIRE_VALIDATION_CONTEXT
     )
@@ -417,3 +433,119 @@ def test_local_validation_rejects_invalid_v2_fields_and_outgoing_builders() -> N
     assert isinstance(wire_resp.root, schema.AgentResponseMessage)
     assert isinstance(wire_resp.root.result, schema.NewSessionResponse)
     assert wire_resp.root.result.available_commands is None
+
+
+def test_beta8_session_updates_and_reserved_tags() -> None:
+    for bad_update in ({"sessionUpdate": "session_rewound"}, {"sessionUpdate": "token_usage"}):
+        with pytest.raises(ValidationError):
+            UpdateSessionNotification.model_validate({"sessionId": "s", "update": bad_update})
+
+    rewound = TypeAdapter(schema.SessionUpdate).validate_python({
+        "sessionUpdate": "session_rewound",
+        "cursorId": "cursor-1",
+    })
+    assert isinstance(rewound, schema.SessionRewoundUpdate)
+    assert rewound.cursor_id == "cursor-1"
+
+    token_usage = TypeAdapter(schema.SessionUpdate).validate_python({
+        "sessionUpdate": "token_usage",
+        "usage": {"totalTokens": 120},
+        "model": "gpt-5",
+    })
+    assert isinstance(token_usage, schema.TokenUsageUpdate)
+    assert token_usage.usage.total_tokens == 120
+    assert token_usage.usage.input_tokens is None
+    assert token_usage.usage.output_tokens is None
+    assert token_usage.model == "gpt-5"
+
+    assert "usage" not in schema.IdleStateUpdate.model_fields
+
+
+def test_beta8_usage_update_patch_and_cumulative_usage() -> None:
+    cumulative_only = schema.UsageUpdate(
+        cumulative_usage=schema.CumulativeUsage(
+            total_tokens=200,
+            models=[schema.ModelUsage(model="m-1", usage=schema.Usage(total_tokens=200))],
+        )
+    )
+    assert cumulative_only.model_dump(mode="json", by_alias=True, exclude_unset=True) == {
+        "sessionUpdate": "usage_update",
+        "cumulativeUsage": {"totalTokens": 200, "models": [{"model": "m-1", "usage": {"totalTokens": 200}}]},
+    }
+
+    wire_patch = UpdateSessionNotification.model_validate(
+        {
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": None,
+                "cost": "malformed",
+                "cumulativeUsage": "malformed",
+            },
+        },
+        context=WIRE_VALIDATION_CONTEXT,
+    )
+    assert wire_patch.model_dump(mode="json", by_alias=True, exclude_unset=True) == {
+        "sessionId": "s",
+        "update": {"sessionUpdate": "usage_update", "used": None},
+    }
+
+    with pytest.raises(ValidationError):
+        UpdateSessionNotification.model_validate({
+            "sessionId": "s",
+            "update": {"sessionUpdate": "usage_update", "used": -1},
+        })
+
+
+def test_beta8_quota_models_and_error_data() -> None:
+    wire_response = schema.QuotaStatusResponse.model_validate(
+        {
+            "pools": [
+                {"bogus": True},
+                {
+                    "poolId": "plan",
+                    "url": "not-a-uri",
+                    "state": "available",
+                    "meters": [
+                        {"bogus": True},
+                        {"meterId": "5h", "usedPercent": 25.0, "resetsAt": "invalid", "status": "ok"},
+                    ],
+                },
+            ]
+        },
+        context=WIRE_VALIDATION_CONTEXT,
+    )
+    assert len(wire_response.pools) == 1
+    assert wire_response.pools[0].url is None
+    assert len(wire_response.pools[0].meters) == 1
+    assert wire_response.pools[0].meters[0].resets_at is None
+    assert wire_response.pools[0].meters[0].used_percent == 25.0
+
+    quota_err = schema.Error.model_validate({
+        "code": -32003,
+        "message": "Quota exceeded",
+        "data": {"poolId": "plan", "meterId": "5h", "resetsAt": "2026-12-22T00:00:00Z"},
+    })
+    parsed_data = schema.QuotaExceededErrorData.model_validate(quota_err.data)
+    assert parsed_data.pool_id == "plan"
+    assert parsed_data.meter_id == "5h"
+    assert parsed_data.resets_at is not None
+    req_err = RequestError.quota_exceeded(parsed_data)
+    assert req_err.code == -32003
+    assert req_err.to_error_obj()["data"] == {
+        "poolId": "plan",
+        "meterId": "5h",
+        "resetsAt": "2026-12-22T00:00:00Z",
+    }
+
+    overloaded = schema.Error.model_validate({"code": -32004, "message": "Overloaded"})
+    assert overloaded.code == -32004
+
+    agent_caps = schema.AgentCapabilities(quota=schema.QuotaCapabilities())
+    client_caps = schema.ClientCapabilities(
+        session=schema.ClientSessionCapabilities(rewind=schema.SessionRewindCapabilities())
+    )
+    cursor_caps = schema.CursorCapabilities(rewind=schema.CursorRewindCapabilities())
+    assert agent_caps.quota is not None
+    assert client_caps.session is not None and client_caps.session.rewind is not None
+    assert cursor_caps.rewind is not None

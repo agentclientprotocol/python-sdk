@@ -1,5 +1,5 @@
 # Generated from schema/v2/meta.json. Do not edit by hand.
-# Schema ref: refs/tags/schema-v2.0.0-beta.4
+# Schema ref: refs/tags/schema-v2.0.0-beta.9
 AGENT_METHODS = {
     "initialize": "initialize",
     "auth_login": "auth/login",
@@ -14,6 +14,7 @@ AGENT_METHODS = {
     "session_list": "session/list",
     "session_delete": "session/delete",
     "session_fork": "session/fork",
+    "session_rewind": "session/rewind",
     "session_archive": "session/archive",
     "session_unarchive": "session/unarchive",
     "session_status": "session/status",
@@ -25,6 +26,7 @@ AGENT_METHODS = {
     "terminal_cancel": "terminal/cancel",
     "auth_logout": "auth/logout",
     "auth_status": "auth/status",
+    "quota_status": "quota/status",
 }
 CLIENT_METHODS = {
     "session_request_permission": "session/request_permission",
@@ -33,6 +35,7 @@ CLIENT_METHODS = {
     "elicitation_create": "elicitation/create",
     "elicitation_complete": "elicitation/complete",
     "auth_status_update": "auth/status_update",
+    "quota_status_update": "quota/status_update",
 }
 PROTOCOL_METHODS = {"cancel_request": "$/cancel_request"}
 PROXY_METHODS = {"proxy_initialize": "proxy/initialize", "proxy_successor": "proxy/successor"}
