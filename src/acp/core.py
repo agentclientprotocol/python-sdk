@@ -53,9 +53,11 @@ async def run_agent(
 
     Args:
         agent: The agent implementation to run.
-        input_stream: The (client) input stream to write to (defaults: ``sys.stdin``).
-        output_stream: The (client) output stream to read from (defaults: ``sys.stdout``).
+        input_stream: The (client) input stream to write to (defaults: ``sys.stdout``).
+        output_stream: The (client) output stream to read from (defaults: ``sys.stdin``).
         use_unstable_protocol: Whether to enable unstable protocol features.
+        stdio_buffer_limit_bytes: Buffer limit for the stdin reader, used only when both
+            streams are omitted (defaults: ``DEFAULT_STDIO_BUFFER_LIMIT_BYTES``, 50 MiB).
         **connection_kwargs: Additional keyword arguments to pass to the
             :class:`AgentSideConnection` constructor.
     """
