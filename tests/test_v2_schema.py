@@ -1,7 +1,9 @@
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from acp import WIRE_VALIDATION_CONTEXT
 from acp.experimental.v2 import PROTOCOL_VERSION, schema
+from acp.experimental.v2._params import build_request
 from acp.experimental.v2.interfaces import CreateElicitationRequest
 from acp.experimental.v2.meta import PROTOCOL_METHODS
 from acp.experimental.v2.schema import (
@@ -68,15 +70,18 @@ def test_idle_state_preserves_failure_details_and_background_snapshot() -> None:
     assert isinstance(notification.update, IdleSessionStateUpdate)
     assert notification.model_dump(by_alias=True, exclude_unset=True) == wire
 
-    ignored_error = UpdateSessionNotification.model_validate({
-        "sessionId": "session-1",
-        "update": {
-            "sessionUpdate": "state_update",
-            "state": "idle",
-            "stopReason": "end_turn",
-            "error": {"code": -32603, "message": "unexpected"},
+    ignored_error = UpdateSessionNotification.model_validate(
+        {
+            "sessionId": "session-1",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "end_turn",
+                "error": {"code": -32603, "message": "unexpected"},
+            },
         },
-    })
+        context=WIRE_VALIDATION_CONTEXT,
+    )
     assert isinstance(ignored_error.update, IdleSessionStateUpdate)
     assert ignored_error.update.stop_reason == "end_turn"
     assert ignored_error.update.error is None
@@ -88,6 +93,25 @@ def test_idle_state_preserves_failure_details_and_background_snapshot() -> None:
             "stopReason": "end_turn",
         },
     }
+
+    # Locally, contradictory error details on a non-error or missing stop_reason are rejected.
+    with pytest.raises(ValidationError):
+        IdleSessionStateUpdate(stop_reason="end_turn", error=schema.Error(code=-32603, message="unexpected"))
+    with pytest.raises(ValidationError):
+        IdleSessionStateUpdate(error=schema.Error(code=-32603, message="unexpected"))
+
+    # Explicit error=None is normalized away instead of emitting null.
+    cleared = IdleSessionStateUpdate(stop_reason="end_turn", error=None)
+    assert cleared.error is None
+    assert cleared.model_dump(by_alias=True, exclude_unset=True) == {
+        "sessionUpdate": "state_update",
+        "state": "idle",
+        "stopReason": "end_turn",
+    }
+
+    # Custom future stop reasons may carry error details locally.
+    custom = IdleSessionStateUpdate(stop_reason="_vendor/rate_limited", error=schema.Error(code=-32000, message="slow"))
+    assert custom.error is not None
 
 
 @pytest.mark.parametrize("mode", ["form", "url", "vendor/custom"])
@@ -134,14 +158,17 @@ def test_available_commands_skip_invalid_entries_and_preserve_extensions() -> No
         {"type": "command", "name": "missing-description"},
         {"type": "_vendor/command", "name": "custom", "description": "Custom command", "opaque": 1},
     ]
-    update = UpdateSessionNotification.model_validate({
+    payload = {
         "sessionId": "s",
         "update": {"sessionUpdate": "available_commands_update", "availableCommands": commands},
-    })
+    }
+    update = UpdateSessionNotification.model_validate(payload, context=WIRE_VALIDATION_CONTEXT)
     assert update.model_dump(by_alias=True, exclude_unset=True)["update"]["availableCommands"] == [
         commands[0],
         commands[2],
     ]
+    with pytest.raises(ValidationError):
+        UpdateSessionNotification.model_validate(payload)
 
 
 def test_cursor_anchor_resolves_known_types_and_preserves_unknown_ones() -> None:
@@ -229,16 +256,19 @@ def test_prompt_idempotency_key_accepts_bounded_strings() -> None:
 
 
 def test_malformed_patch_fields_are_omitted_while_explicit_null_clears_stay() -> None:
-    notification = UpdateSessionNotification.model_validate({
-        "sessionId": "session-1",
-        "update": {
-            "sessionUpdate": "tool_call_update",
-            "toolCallId": "tool-1",
-            "name": 42,
-            "title": None,
-            "_meta": [],
+    notification = UpdateSessionNotification.model_validate(
+        {
+            "sessionId": "session-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "name": 42,
+                "title": None,
+                "_meta": [],
+            },
         },
-    })
+        context=WIRE_VALIDATION_CONTEXT,
+    )
     assert notification.model_dump(by_alias=True, exclude_unset=True) == {
         "sessionId": "session-1",
         "update": {
@@ -250,17 +280,23 @@ def test_malformed_patch_fields_are_omitted_while_explicit_null_clears_stay() ->
 
 
 def test_dual_deserialize_list_fields_fallback_and_filter() -> None:
-    fallback = schema.NewSessionResponse.model_validate({"sessionId": "s", "availableCommands": 123})
+    fallback = schema.NewSessionResponse.model_validate(
+        {"sessionId": "s", "availableCommands": 123},
+        context=WIRE_VALIDATION_CONTEXT,
+    )
     assert fallback.available_commands is None
     assert fallback.model_dump(by_alias=True, exclude_unset=True) == {"sessionId": "s"}
 
-    filtered = schema.NewSessionResponse.model_validate({
-        "sessionId": "s",
-        "availableCommands": [
-            {"type": "command", "name": "plan", "description": "Plan"},
-            {"type": "command", "name": "missing-description"},
-        ],
-    })
+    filtered = schema.NewSessionResponse.model_validate(
+        {
+            "sessionId": "s",
+            "availableCommands": [
+                {"type": "command", "name": "plan", "description": "Plan"},
+                {"type": "command", "name": "missing-description"},
+            ],
+        },
+        context=WIRE_VALIDATION_CONTEXT,
+    )
     assert [cmd.name for cmd in filtered.available_commands or []] == ["plan"]
 
 
@@ -303,7 +339,15 @@ def test_replay_from_start_constructor_fills_discriminator() -> None:
 @pytest.mark.parametrize("stop_reason", [[], {}])
 def test_idle_state_salvages_unhashable_stop_reason(stop_reason: object) -> None:
     error = {"code": -32603, "message": "failed"}
-    update = IdleSessionStateUpdate.model_validate({"stopReason": stop_reason, "error": error})
+    update = IdleSessionStateUpdate.model_validate(
+        {
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "stopReason": stop_reason,
+            "error": error,
+        },
+        context=WIRE_VALIDATION_CONTEXT,
+    )
     assert update.stop_reason is None
     assert update.model_dump(by_alias=True, exclude_unset=True) == {
         "sessionUpdate": "state_update",
@@ -315,10 +359,61 @@ def test_idle_state_salvages_unhashable_stop_reason(stop_reason: object) -> None
 @pytest.mark.parametrize("options", [[], [{}]])
 def test_select_group_requires_options_after_item_filtering(options: list[dict[str, str]]) -> None:
     with pytest.raises(ValidationError):
-        schema.SessionConfigSelectGroup.model_validate({"groupId": "g", "name": "Group", "options": options})
+        schema.SessionConfigSelectGroup.model_validate(
+            {"groupId": "g", "name": "Group", "options": options},
+            context=WIRE_VALIDATION_CONTEXT,
+        )
 
 
 def test_select_group_retains_valid_options() -> None:
     option = {"value": "fast", "name": "Fast"}
-    group = schema.SessionConfigSelectGroup.model_validate({"groupId": "g", "name": "Group", "options": [{}, option]})
+    group = schema.SessionConfigSelectGroup.model_validate(
+        {"groupId": "g", "name": "Group", "options": [{}, option]},
+        context=WIRE_VALIDATION_CONTEXT,
+    )
     assert group.options == [schema.SessionConfigSelectOption.model_validate(option)]
+
+
+def test_local_validation_rejects_invalid_v2_fields_and_outgoing_builders() -> None:
+    with pytest.raises(ValidationError):
+        schema.ToolCallLocation(path="/p", line=0)
+
+    with pytest.raises(ValidationError):
+        schema.ToolCallLocation.model_validate({"path": "/p", "line": 0})
+
+    with pytest.raises(ValidationError):
+        IdleSessionStateUpdate(stop_reason=[])  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        build_request(
+            schema.UpdateSessionNotification,
+            {
+                "session_id": "s",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"type": "command", "name": "missing-description"}],
+                },
+            },
+            {},
+        )
+
+    salvaged_location = schema.ToolCallLocation.model_validate(
+        {"path": "/p", "line": 0}, context=WIRE_VALIDATION_CONTEXT
+    )
+    assert salvaged_location.line is None
+    assert "line" not in salvaged_location.model_fields_set
+
+    # v2 RootModel respects local vs. wire validation: locally AgentResponse does not
+    # salvage malformed NewSessionResponse fields, whereas wire context does.
+    malformed_resp = {"id": 1, "result": {"sessionId": "s", "availableCommands": 123}}
+    local_resp = schema.AgentResponse(malformed_resp)  # type: ignore[arg-type]
+    assert isinstance(local_resp.root, schema.AgentResponseMessage)
+    assert not isinstance(local_resp.root.result, schema.NewSessionResponse)
+    local_validated = schema.AgentResponse.model_validate(malformed_resp)
+    assert isinstance(local_validated.root, schema.AgentResponseMessage)
+    assert not isinstance(local_validated.root.result, schema.NewSessionResponse)
+
+    wire_resp = schema.AgentResponse.model_validate(malformed_resp, context=WIRE_VALIDATION_CONTEXT)
+    assert isinstance(wire_resp.root, schema.AgentResponseMessage)
+    assert isinstance(wire_resp.root.result, schema.NewSessionResponse)
+    assert wire_resp.root.result.available_commands is None

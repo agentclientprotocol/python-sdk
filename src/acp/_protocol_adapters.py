@@ -4,6 +4,7 @@ from typing import Any, cast
 
 from pydantic import BaseModel, TypeAdapter
 
+from ._deserialize import WIRE_VALIDATION_CONTEXT
 from .exceptions import RequestError
 from .schema import (
     CreateElicitationRequest,
@@ -23,7 +24,7 @@ _CREATE_ELICITATION_REQUEST_ADAPTER = TypeAdapter(CreateElicitationRequest)
 
 
 def validate_create_elicitation_request(params: Any) -> CreateElicitationRequest:
-    return _CREATE_ELICITATION_REQUEST_ADAPTER.validate_python(params)
+    return _CREATE_ELICITATION_REQUEST_ADAPTER.validate_python(params, context=WIRE_VALIDATION_CONTEXT)
 
 
 def _mode_from_create_elicitation_request(
@@ -68,5 +69,5 @@ def elicitation_to_kwargs(request: BaseModel) -> dict[str, Any]:
 
 def validate_set_config_option_request(params: Any) -> BaseModel:
     if isinstance(params, dict) and params.get("type") == "boolean":
-        return SetSessionConfigOptionBooleanRequest.model_validate(params)
-    return SetSessionConfigOptionSelectRequest.model_validate(params)
+        return SetSessionConfigOptionBooleanRequest.model_validate(params, context=WIRE_VALIDATION_CONTEXT)
+    return SetSessionConfigOptionSelectRequest.model_validate(params, context=WIRE_VALIDATION_CONTEXT)

@@ -6,19 +6,18 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar, get_args, get
 
 import pydantic
 from pydantic import (
-    ModelWrapValidatorHandler,
     ValidationInfo,
     model_validator,
 )
 
-from acp._deserialize import track_defaulted_fields
+from acp._deserialize import WIRE_VALIDATION_CONTEXT as WIRE_VALIDATION_CONTEXT
+from acp._deserialize import is_wire_validation
 from acp._schema_base import BaseModel as _BaseModel
 
 if TYPE_CHECKING:
     from .schema import InitialBooleanConfigOption, InitialIdConfigOption, OtherInitialConfigOption
 
 ElicitationContent = dict[str, Any]
-WIRE_VALIDATION_CONTEXT: dict[str, bool] = {"require_tags": True}
 _NON_ERROR_STOP_REASONS: frozenset[str] = frozenset({
     "end_turn",
     "max_tokens",
@@ -105,18 +104,10 @@ class BaseModel(_BaseModel):
         "OtherMultiSelectItems": ("type", frozenset({"string"})),
     }
 
-    @model_validator(mode="wrap")
-    @classmethod
-    def _discard_defaulted_fields(cls, value: Any, handler: ModelWrapValidatorHandler[Any]) -> Any:
-        with track_defaulted_fields() as discarded:
-            model = handler(value)
-        model.model_fields_set.difference_update(discarded)
-        return model
-
     @model_validator(mode="before")
     @classmethod
     def _require_wire_tags(cls, value: Any, info: ValidationInfo) -> Any:
-        if isinstance(value, dict) and info.context and info.context.get("require_tags"):
+        if isinstance(value, dict) and is_wire_validation(info):
             for name, alias in _required_literal_fields(cls):
                 if alias not in value and name not in value:
                     raise ValueError(f"Field required: {alias!r}")
@@ -153,11 +144,13 @@ class TitledMultiSelectItemsModel(BaseModel):
 class IdleStateUpdateModel(BaseModel):
     @model_validator(mode="before")
     @classmethod
-    def _ignore_error_for_non_error_stop_reason(cls, value: Any) -> Any:
+    def _ignore_error_for_non_error_stop_reason(cls, value: Any, info: ValidationInfo) -> Any:
         if not isinstance(value, dict) or "error" not in value:
             return value
         stop_reason = value.get("stopReason", value.get("stop_reason"))
         if stop_reason is None or (isinstance(stop_reason, str) and stop_reason in _NON_ERROR_STOP_REASONS):
+            if not is_wire_validation(info) and value["error"] is not None:
+                raise ValueError("IdleStateUpdate error details require stop_reason='error' or a custom stop reason")
             return {key: item for key, item in value.items() if key != "error"}
         return value
 

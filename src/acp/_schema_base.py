@@ -5,6 +5,7 @@ from typing import Any, ClassVar, Literal, get_args, get_origin
 import pydantic
 from pydantic import (
     ConfigDict,
+    ModelWrapValidatorHandler,
     SerializationInfo,
     SerializerFunctionWrapHandler,
     ValidationInfo,
@@ -14,7 +15,7 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_snake
 
-from ._deserialize import use_default_on_error
+from ._deserialize import is_wire_validation, track_defaulted_fields, use_default_on_error
 
 ElicitationContent = dict[str, str | int | float | bool | list[str]]
 
@@ -86,6 +87,22 @@ class BaseModel(pydantic.BaseModel):
     @classmethod
     def _use_meta_default_on_error(cls, value: Any, handler: Any, info: ValidationInfo) -> Any:
         return use_default_on_error(value, handler, info)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _discard_defaulted_fields(
+        cls,
+        value: Any,
+        handler: ModelWrapValidatorHandler[Any],
+        info: ValidationInfo,
+    ) -> Any:
+        if not is_wire_validation(info):
+            return handler(value)
+        with track_defaulted_fields() as discarded:
+            model = handler(value)
+        if discarded:
+            model.model_fields_set.difference_update(discarded)
+        return model
 
     @model_validator(mode="before")
     @classmethod
