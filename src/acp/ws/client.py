@@ -85,8 +85,10 @@ async def create_websocket_stream(
     affinity (e.g. sticky sessions behind a load balancer). A single WebSocket is
     one long-lived connection, so cookie support matters across *reconnects*:
     pass a caller-owned ``cookie_store`` reused between fresh streams. Any cookies
-    already in the store are sent as a ``Cookie`` header on the handshake, and any
-    ``Set-Cookie`` headers on the upgrade response are captured back into it.
+    already in the store are sent as a ``Cookie`` header on the handshake, unless
+    ``headers`` already contains a ``Cookie`` header (matched case-insensitively),
+    in which case that header is sent unchanged. Any ``Set-Cookie`` headers on the
+    upgrade response are captured back into the store.
 
     Args:
         url: The ACP WebSocket endpoint (e.g. ``ws://host/acp``).
