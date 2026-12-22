@@ -1,6 +1,7 @@
 {
   "private": true,
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.12.0"
+    "@agentclientprotocol/sdk": "2.15.0",
+    "ws": "^8.19.0"
   }
 }

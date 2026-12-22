@@ -1,16 +1,23 @@
-"""Exercise the TypeScript and Python SDKs in both stdio roles."""
+"""Exercise the TypeScript and Python SDKs across stdio, HTTP, and WebSocket."""
 
 import argparse
 import asyncio
+import json
+import socket
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
+
+import uvicorn
 
 import acp
 from acp import schema as v1
-from acp.experimental import v2
+from acp.experimental import AgentProtocolRouter, v2
 from acp.experimental.v2 import schema as s2
+from acp.http.asgi import create_asgi_app
+from acp.http.client import create_http_stream
 from acp.transports import spawn_stdio_transport
+from acp.ws.client import create_websocket_stream
 from e2e.nightly.wire_recorder import (
     HERE,
     PYTHON,
@@ -23,7 +30,9 @@ from e2e.nightly.wire_recorder import (
 )
 
 SCRIPT = str(HERE / "ts_interop" / "interop.mjs")
+HTTP_SCRIPT = str(HERE / "ts_interop" / "http_interop.mjs")
 TIMEOUT = 30
+BIG_UPDATE_BYTES = 1_200_000
 
 
 class V1Client(acp.Client):
@@ -103,6 +112,270 @@ async def python_v2(command: list[str]) -> None:
     check_exit(process.returncode, "TS v2 agent and recorder")
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _HttpV1Agent(acp.Agent):
+    durable: ClassVar[dict[str, list[Any]]] = {}
+    seq = 0
+
+    def __init__(self) -> None:
+        self._conn: Any = None
+
+    def on_connect(self, conn: Any) -> None:
+        self._conn = conn
+
+    async def initialize(self, protocol_version: int, **kwargs: Any) -> v1.InitializeResponse:
+        return v1.InitializeResponse(
+            protocol_version=1,
+            agent_capabilities=v1.AgentCapabilities(
+                load_session=True,
+                session_capabilities=v1.SessionCapabilities(
+                    fork=v1.SessionForkCapabilities(),
+                    title=v1.SessionTitleCapabilities(),
+                    resume=v1.SessionResumeCapabilities(),
+                ),
+            ),
+        )
+
+    async def new_session(self, cwd: str, mcp_servers: Any = None, **kwargs: Any) -> v1.NewSessionResponse:
+        _HttpV1Agent.seq += 1
+        sid = f"py-sess-{_HttpV1Agent.seq}"
+        _HttpV1Agent.durable[sid] = []
+        return v1.NewSessionResponse(session_id=sid)
+
+    async def set_session_title(self, session_id: str, title: str, **kwargs: Any) -> v1.SetSessionTitleResponse:
+        require(session_id in _HttpV1Agent.durable, f"unknown session {session_id}")
+        return v1.SetSessionTitleResponse(title=title)
+
+    async def fork_session(self, cwd: str, session_id: str, **kwargs: Any) -> v1.ForkSessionResponse:
+        require(session_id in _HttpV1Agent.durable, f"unknown session {session_id}")
+        _HttpV1Agent.seq += 1
+        fid = f"{session_id}-fork-{_HttpV1Agent.seq}"
+        _HttpV1Agent.durable[fid] = []
+        return v1.ForkSessionResponse(session_id=fid)
+
+    async def load_session(self, cwd: str, session_id: str, **kwargs: Any) -> v1.LoadSessionResponse:
+        for update in _HttpV1Agent.durable[session_id]:
+            await self._conn.session_update(session_id=session_id, update=update)
+        return v1.LoadSessionResponse()
+
+    async def prompt(self, prompt: list[Any], session_id: str, **kwargs: Any) -> v1.PromptResponse:
+        text = prompt[0].text if prompt else ""
+        if text == "big":
+            await self._conn.session_update(
+                session_id=session_id,
+                update=v1.AgentMessageChunk(content=v1.TextContentBlock(text="B" * BIG_UPDATE_BYTES)),
+            )
+            return v1.PromptResponse(stop_reason="end_turn")
+        perm = await self._conn.request_permission(
+            session_id=session_id,
+            tool_call=v1.ToolCallUpdate(tool_call_id="tc-py", title="Confirm from Python"),
+            options=[v1.PermissionOption(option_id="allow", name="Allow", kind="allow_once")],
+        )
+        require(isinstance(perm.outcome, v1.AllowedOutcome), f"unexpected permission outcome: {perm}")
+        update = v1.AgentMessageChunk(content=v1.TextContentBlock(text=f"py-echo:{text}"))
+        _HttpV1Agent.durable[session_id].append(update)
+        await self._conn.session_update(session_id=session_id, update=update)
+        return v1.PromptResponse(stop_reason="end_turn")
+
+
+class _HttpV2Agent:
+    durable: ClassVar[set[str]] = set()
+    seq = 0
+
+    def __init__(self) -> None:
+        self._conn: v2.AgentSideConnection | None = None
+
+    def on_connect(self, conn: v2.AgentSideConnection) -> None:
+        self._conn = conn
+
+    async def initialize(self, protocol_version: int, info: s2.Implementation, **kwargs: Any) -> s2.InitializeResponse:
+        return s2.InitializeResponse(
+            protocol_version=2,
+            info=s2.Implementation(name="nightly-python-http", version="1.0.0"),
+            capabilities=s2.AgentCapabilities(session=s2.SessionCapabilities(), quota=s2.QuotaCapabilities()),
+        )
+
+    async def quota_status(self, **kwargs: Any) -> s2.QuotaStatusResponse:
+        return s2.QuotaStatusResponse(
+            pools=[
+                s2.QuotaPool(
+                    pool_id="plan",
+                    state="available",
+                    meters=[s2.QuotaMeter(meter_id="5h", used_percent=10.0)],
+                )
+            ]
+        )
+
+    async def new_session(self, cwd: str, **kwargs: Any) -> s2.NewSessionResponse:
+        _HttpV2Agent.seq += 1
+        sid = f"py-v2-sess-{_HttpV2Agent.seq}"
+        _HttpV2Agent.durable.add(sid)
+        return s2.NewSessionResponse(session_id=sid)
+
+    async def resume_session(self, session_id: str, cwd: str, **kwargs: Any) -> s2.ResumeSessionResponse:
+        require(session_id in _HttpV2Agent.durable, f"unknown v2 session {session_id}")
+        return s2.ResumeSessionResponse()
+
+    async def rewind_session(self, session_id: str, cursor_id: str, **kwargs: Any) -> None:
+        require(session_id in _HttpV2Agent.durable, f"unknown v2 session {session_id}")
+        if self._conn is None:
+            raise RuntimeError("agent connection missing")
+        await self._conn.session_update(
+            session_id=session_id,
+            update=s2.SessionRewoundUpdate(cursor_id=cursor_id),
+        )
+
+
+async def _python_http_v1(transport_kind: str, url: str) -> None:
+    async def open_stream() -> Any:
+        return create_http_stream(url) if transport_kind == "http" else await create_websocket_stream(url)
+
+    client = V1Client()
+    stream = await open_stream()
+    conn = acp.connect_to_agent(client, stream, use_unstable_protocol=True)
+    try:
+        init = await conn.initialize(protocol_version=1)
+        require(init.protocol_version == 1, f"unexpected initialize response: {init}")
+        session = await conn.new_session(cwd=str(Path.cwd()), mcp_servers=[])
+        sid = session.session_id
+        title = await conn.set_session_title(session_id=sid, title="From Python")
+        require(title.title == "From Python", f"unexpected title: {title}")
+        forked = await conn.fork_session(cwd=str(Path.cwd()), session_id=sid)
+        require(forked.session_id != sid, f"expected forked session id: {forked}")
+        reply = await conn.prompt(session_id=sid, prompt=[v1.TextContentBlock(text="hello-ts")])
+        require(reply.stop_reason == "end_turn", f"unexpected stop reason: {reply}")
+        require(client.permissions == 1 and "ts-echo:hello-ts" in client.messages, "missing TS echo or permission")
+        if transport_kind == "ws":
+            big_reply = await conn.prompt(session_id=sid, prompt=[v1.TextContentBlock(text="big")])
+            require(big_reply.stop_reason == "end_turn", f"unexpected big stop reason: {big_reply}")
+            require(any(len(m) == BIG_UPDATE_BYTES for m in client.messages), "missing large WS update")
+    finally:
+        await conn.close()
+        await stream.close()
+
+    client2 = V1Client()
+    stream2 = await open_stream()
+    conn2 = acp.connect_to_agent(client2, stream2, use_unstable_protocol=True)
+    try:
+        await conn2.initialize(protocol_version=1)
+        await conn2.load_session(cwd=str(Path.cwd()), session_id=sid, mcp_servers=[])
+        await asyncio.sleep(0.1)
+        require("ts-echo:hello-ts" in client2.messages, f"missing replayed update: {client2.messages}")
+    finally:
+        await conn2.close()
+        await stream2.close()
+
+    client3 = V1Client()
+    stream3 = await open_stream()
+    conn3 = acp.connect_to_agent(client3, stream3, use_unstable_protocol=True)
+    try:
+        await conn3.initialize(protocol_version=1)
+        await conn3.resume_session(cwd=str(Path.cwd()), session_id=sid, mcp_servers=[])
+    finally:
+        await conn3.close()
+        await stream3.close()
+
+
+async def _python_http_v2(transport_kind: str, url: str) -> None:
+    async def open_stream() -> Any:
+        return create_http_stream(url) if transport_kind == "http" else await create_websocket_stream(url)
+
+    client = V2Client()
+    stream = await open_stream()
+    conn = v2.connect_to_agent(client, stream)
+    try:
+        init = await conn.initialize(2, s2.Implementation(name="nightly-python-http", version="1.0.0"))
+        require(init.protocol_version == 2, f"unexpected initialize response: {init}")
+        quota = await conn.quota_status()
+        require(bool(quota.pools) and quota.pools[0].pool_id == "plan", f"unexpected quota: {quota}")
+        session = await conn.new_session(cwd=str(Path.cwd()))
+        sid = session.session_id
+        await conn.rewind_session(session_id=sid, cursor_id="cur-1")
+        await asyncio.sleep(0.1)
+        require(
+            any(
+                session_id == sid and isinstance(update, s2.SessionRewoundUpdate) and update.cursor_id == "cur-1"
+                for session_id, update in client.updates
+            ),
+            f"missing session_rewound update: {client.updates}",
+        )
+    finally:
+        await conn.close()
+        await stream.close()
+
+    client2 = V2Client()
+    stream2 = await open_stream()
+    conn2 = v2.connect_to_agent(client2, stream2)
+    try:
+        await conn2.initialize(2, s2.Implementation(name="nightly-python-http", version="1.0.0"))
+        await conn2.resume_session(session_id=sid, cwd=str(Path.cwd()))
+    finally:
+        await conn2.close()
+        await stream2.close()
+
+
+async def _run_http_ws_interop() -> None:
+    for version, runner in (("v1", _python_http_v1), ("v2", _python_http_v2)):
+        proc = await asyncio.create_subprocess_exec(
+            "node",
+            HTTP_SCRIPT,
+            "server",
+            version,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            if proc.stdout is None:
+                raise RuntimeError("missing node server stdout")
+            line = await asyncio.wait_for(proc.stdout.readline(), TIMEOUT)
+            require(bool(line), "node HTTP server exited before reporting port")
+            port = json.loads(line.decode())["port"]
+            for kind, scheme in (("http", "http"), ("ws", "ws")):
+                await asyncio.wait_for(runner(kind, f"{scheme}://127.0.0.1:{port}/acp"), TIMEOUT)
+                print(f"Python → TypeScript {version} {kind}: passed")
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+            await proc.communicate()
+
+    _HttpV1Agent.durable.clear()
+    _HttpV2Agent.durable.clear()
+    port = _free_port()
+    router = AgentProtocolRouter(
+        v1=lambda conn: _HttpV1Agent(),
+        v2=lambda conn: _HttpV2Agent(),
+        use_unstable_protocol=True,
+    )
+    app = create_asgi_app(router)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    server_task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.05)
+    try:
+        for version in ("v1", "v2"):
+            for kind, scheme in (("http", "http"), ("ws", "ws")):
+                proc = await asyncio.create_subprocess_exec(
+                    "node",
+                    HTTP_SCRIPT,
+                    "client",
+                    version,
+                    kind,
+                    f"{scheme}://127.0.0.1:{port}/acp",
+                )
+                rc = await asyncio.wait_for(proc.wait(), TIMEOUT)
+                check_exit(rc, f"TypeScript → Python {version} {kind}")
+                print(f"TypeScript → Python {version} {kind}: passed")
+    finally:
+        server.should_exit = True
+        await server_task
+
+
 def run(output: Path) -> None:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -127,6 +400,8 @@ def run(output: Path) -> None:
         check_recording(trace)
         audit_wire(trace, extensions=True)
         print(f"Python → TypeScript v{version}: passed")
+
+    asyncio.run(_run_http_ws_interop())
 
 
 if __name__ == "__main__":
