@@ -21,6 +21,7 @@ class FakeServer:
 
     def __init__(self) -> None:
         self.posts: list[dict[str, Any]] = []
+        self.post_headers: list[dict[str, str]] = []
         self.deleted = False
         # Queues feeding the connection-scoped and session-scoped SSE streams.
         self.conn_stream: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -39,6 +40,7 @@ class FakeServer:
     def _handle_post(self, request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         self.posts.append(body)
+        self.post_headers.append({k.lower(): v for k, v in request.headers.items()})
         if body.get("method") == "initialize":
             return httpx2.Response(
                 200,
@@ -418,6 +420,48 @@ async def test_connection_sse_preserves_split_and_multiline_events(layout: str) 
             server.conn_stream.put_nowait(chunk)
         assert await asyncio.wait_for(transport.receive(), timeout=1) == first
         assert await asyncio.wait_for(transport.receive(), timeout=1) == second
+    finally:
+        await transport.close()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_client_sends_session_header_for_all_session_params_and_responses() -> None:
+    server = FakeServer()
+    transport, client = _make_transport(server)
+    try:
+        await transport.send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
+        await asyncio.wait_for(transport.receive(), timeout=1)
+
+        # Requests with params.sessionId (including load, set_title, rewind, options) carry Acp-Session-Id.
+        for request_id, method, params in (
+            (1, "session/load", {"sessionId": "s-load", "cwd": "/", "mcpServers": []}),
+            (2, "session/set_title", {"sessionId": "s-1", "title": "Hello"}),
+            (3, "session/rewind", {"sessionId": "s-1", "cursorId": "c-1"}),
+            (4, "session/options", {"cwd": "/", "sessionId": "s-1"}),
+            (5, "session/options", {"cwd": "/"}),
+        ):
+            await transport.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+
+        posted = server.post_headers[1:]
+        assert posted[0].get(SESSION_ID_HEADER.lower()) == "s-load"
+        assert posted[1].get(SESSION_ID_HEADER.lower()) == "s-1"
+        assert posted[2].get(SESSION_ID_HEADER.lower()) == "s-1"
+        assert posted[3].get(SESSION_ID_HEADER.lower()) == "s-1"
+        assert SESSION_ID_HEADER.lower() not in posted[4]
+
+        # A client response to a session-scoped server request echoes Acp-Session-Id.
+        perm_req = {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {"sessionId": "s-perm", "toolCall": {"toolCallId": "t1"}, "options": []},
+        }
+        server.push_conn(perm_req)
+        assert await asyncio.wait_for(transport.receive(), timeout=1) == perm_req
+
+        await transport.send({"jsonrpc": "2.0", "id": 99, "result": {"outcome": {"outcome": "cancelled"}}})
+        assert server.post_headers[-1].get(SESSION_ID_HEADER.lower()) == "s-perm"
     finally:
         await transport.close()
         await client.aclose()
