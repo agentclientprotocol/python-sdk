@@ -417,6 +417,35 @@ async def test_asgi_websocket_delivers_notification_after_error_reply_fails() ->
 
 
 @pytest.mark.asyncio
+async def test_asgi_websocket_session_update_raises_connection_error_after_peer_is_gone() -> None:
+    connected: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+    class Agent(_Agent):
+        def on_connect(self, conn: Any) -> None:
+            connected.set_result(conn)
+
+    async def failed_send(message: dict[str, Any]) -> None:
+        if message["type"] == "websocket.send":
+            raise OSError("Peer closed")
+
+    socket = _FakeAsgiSocket()
+    socket.client_connect()
+    handler = asyncio.create_task(
+        handle_websocket(lambda conn: Agent(), WebSocket({"type": "websocket"}, socket.receive, failed_send))
+    )
+    update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "yo"}}
+    try:
+        conn = await asyncio.wait_for(connected, timeout=1)
+        # Starlette raises WebSocketDisconnect for the first send and RuntimeError for the next.
+        for _ in range(2):
+            with pytest.raises(ConnectionError):
+                await conn.session_update(session_id="sess-ws", update=update)
+    finally:
+        socket.client_disconnect()
+        await asyncio.wait_for(handler, timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_asgi_websocket_warns_once_on_binary_frames(caplog: pytest.LogCaptureFixture) -> None:
     socket = _FakeAsgiSocket()
     socket.client_connect()
