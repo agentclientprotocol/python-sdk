@@ -1,4 +1,5 @@
 import asyncio
+import asyncio.subprocess as aio_subprocess
 import os
 import subprocess
 import sys
@@ -62,7 +63,7 @@ async def test_spawn_stdio_transport_does_not_block_on_child_stderr() -> None:
 @pytest.mark.asyncio
 async def test_spawn_stdio_transport_can_still_capture_stderr() -> None:
     script = 'import sys; sys.stderr.write("oops"); sys.stderr.flush()'
-    async with spawn_stdio_transport(sys.executable, "-c", script, stderr=asyncio.subprocess.PIPE) as (
+    async with spawn_stdio_transport(sys.executable, "-c", script, stderr=aio_subprocess.PIPE) as (
         _reader,
         _writer,
         process,
