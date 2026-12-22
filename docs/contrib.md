@@ -14,7 +14,7 @@ Both the tracker view and the session snapshot distinguish tool collections that
 
 Feed raw `SessionNotification` events into one accumulator per UI controller and render from immutable snapshots:
 
-- `apply(notification)` merges message chunks, plan updates, mode/config changes, and `tool_call` / `tool_call_update` payloads (including out-of-order updates).
+- `apply(notification)` merges message chunks, plan updates, current mode and available command updates, and `tool_call` / `tool_call_update` payloads (including out-of-order updates).
 - `snapshot()` returns an immutable `SessionSnapshot` Pydantic model with copied tool input/output payloads.
 - Each tool call snapshot includes the optional programmatic `name`. An update that omits the name or sets it to `null` leaves the previous name unchanged.
 - `subscribe(callback)` pushes updated snapshots to subscribers whenever state changes.
