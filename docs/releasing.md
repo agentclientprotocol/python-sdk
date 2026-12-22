@@ -18,6 +18,6 @@ Releases track pinned upstream ACP schema tags (`schema/VERSION` for v1 and `sch
 
 ## Publishing
 
-Create and publish a GitHub Release on `main` whose tag matches the package version (for example `1.0.0`). `.github/workflows/on-release-main.yml` syncs the version, builds and publishes to PyPI, and deploys the MkDocs site to GitHub Pages.
+Create and publish a GitHub Release on `main` whose tag matches the package version (for example `1.0.0`). `.github/workflows/on-release-main.yml` syncs the version, builds and publishes to PyPI. When it succeeds, `.github/workflows/pages.yml` (**Publish release docs**) builds the MkDocs site from the release commit and deploys it to GitHub Pages.
 
 To republish documentation for an existing tag, trigger **Actions → Publish release docs → Run workflow** on `main` with the target `release-tag`.
