@@ -11,7 +11,7 @@ from acp._transport import memory_transport_pair
 from acp.agent.connection import AgentSideConnection
 from acp.connection import Connection
 from acp.exceptions import RequestError
-from acp.interfaces import Agent
+from acp.interfaces import Agent, Client
 
 REQUESTS = [
     ("delete_session", "session/delete", {"session_id": "s"}, schema.DeleteSessionResponse()),
@@ -133,6 +133,66 @@ async def test_unimplemented_requests_report_method_not_found(wire_method):
     ):
         with pytest.raises(RequestError, check=lambda error: error.code == -32601):
             await asyncio.wait_for(peer.send_request(wire_method, {}), timeout=1)
+
+
+class PartialAgent(Agent):
+    """Inherits every method from the protocol."""
+
+
+class PartialClient(Client):
+    """Inherits every method from the protocol."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "name", "params"),
+    [
+        ("agent", "write_text_file", {"session_id": "s", "path": "/f", "content": "x"}),
+        ("agent", "ext_method", {"method": "custom", "params": {}}),
+        ("client", "new_session", {"cwd": "/w"}),
+        ("client", "load_session", {"cwd": "/w", "session_id": "s"}),
+        ("client", "authenticate", {"method_id": "m"}),
+        ("client", "ext_method", {"method": "custom", "params": {}}),
+    ],
+)
+async def test_inherited_request_stubs_report_method_not_found(caller, name, params):
+    agent_transport, client_transport = memory_transport_pair()
+    async with (
+        AgentSideConnection(PartialAgent(), agent_transport) as agent_side,
+        connect_to_agent(PartialClient(), client_transport) as client_side,
+    ):
+        connection = agent_side if caller == "agent" else client_side
+        with pytest.raises(RequestError, check=lambda error: error.code == -32601):
+            await asyncio.wait_for(getattr(connection, name)(**params), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_inherited_request_stub_does_not_shadow_a_legacy_handler():
+    class LegacyAgent(Agent):
+        async def newSession(self, params):
+            return schema.NewSessionResponse(session_id=params.cwd)
+
+    agent_transport, client_transport = memory_transport_pair()
+    async with (
+        AgentSideConnection(LegacyAgent(), agent_transport),
+        connect_to_agent(PartialClient(), client_transport) as client_side,
+    ):
+        with pytest.warns(DeprecationWarning):
+            response = await asyncio.wait_for(client_side.new_session(cwd="/w"), timeout=1)
+    assert response.session_id == "/w"
+
+
+@pytest.mark.asyncio
+async def test_inherited_cancel_stub_ignores_the_notification(caplog):
+    agent_transport, client_transport = memory_transport_pair()
+    async with (
+        AgentSideConnection(PartialAgent(), agent_transport),
+        connect_to_agent(PartialClient(), client_transport) as client_side,
+    ):
+        await client_side.cancel(session_id="s")
+        with pytest.raises(RequestError):
+            await asyncio.wait_for(client_side.authenticate(method_id="m"), timeout=1)
+    assert not caplog.records
 
 
 @pytest.mark.asyncio

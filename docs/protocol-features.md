@@ -10,7 +10,7 @@ Core session, authentication, filesystem, and terminal methods work out of the b
 await run_agent(MyAgent(), use_unstable_protocol=True)
 ```
 
-Check the peer's advertised capabilities from `initialize` before calling optional or unstable methods. Unimplemented request handlers return JSON-RPC method-not-found (`-32601`).
+Check the peer's advertised capabilities from `initialize` before calling optional or unstable methods. Unimplemented request handlers, including those inherited from `acp.Agent` or `acp.Client`, return JSON-RPC method-not-found (`-32601`). The exception is `terminal/*`, which returns an empty result.
 
 ## Session notices
 
