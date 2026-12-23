@@ -207,9 +207,8 @@ class Connection:
     def _notify_observers(self, direction: StreamDirection, message: dict[str, Any]) -> None:
         if not self._observers:
             return
-        snapshot = copy.deepcopy(message)
-        event = StreamEvent(direction, snapshot)
         for observer in list(self._observers):
+            event = StreamEvent(direction, copy.deepcopy(message))
             try:
                 result = observer(event)
             except Exception:
