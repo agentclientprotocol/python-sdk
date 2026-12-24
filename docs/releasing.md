@@ -6,7 +6,7 @@ Releases track pinned upstream ACP schema tags (`schema/VERSION` for v1 and `sch
 
 1. Refresh generated bindings when advancing the upstream schema:
    ```bash
-   ACP_SCHEMA_VERSION=schema-v1.35.0 make gen-all
+   ACP_SCHEMA_VERSION=schema-v1.39.1 make gen-all
    ACP_SCHEMA_VERSION=schema-v2.0.0-beta.4 make gen-v2
    ```
 2. Bump the version in `pyproject.toml` (PEP 440, e.g. `1.0.0rc3` or `1.0.0`) and refresh `uv.lock` when dependencies change.

@@ -180,11 +180,11 @@ async def test_request_metadata_notifications_and_error_domains(peers, schema):
         "params": {"progressToken": "p", "progress": 1},
         "trace": "notification",
     }
-    client.outcome = RequestError(-33001, "server unavailable")
+    client.outcome = RequestError(-32002, "server unavailable")
     with pytest.raises(RequestError) as error:
         await a.mcp_message(server_id="s", request_id="next", method="tools/list")
     assert isinstance(error.value, RequestError)
-    assert error.value.code == -33001
+    assert error.value.code == -32002
 
 
 @pytest.mark.asyncio
@@ -208,7 +208,7 @@ async def test_invalid_outgoing_outcomes_are_binding_failures(peers, outcome):
     with pytest.raises(RequestError) as error:
         await a.mcp_message(server_id="s", request_id="r", method="tools/call")
     assert isinstance(error.value, RequestError)
-    assert error.value.code == -33002
+    assert error.value.code == -32603
 
 
 @pytest.mark.asyncio

@@ -43,6 +43,8 @@ from ..schema import (
     MessageMcpRequest,
     MessageMcpResponse,
     PermissionOption,
+    QuotaPool,
+    QuotaStatusUpdateNotification,
     ReadTextFileRequest,
     ReadTextFileResponse,
     ReleaseTerminalRequest,
@@ -59,6 +61,7 @@ from ..schema import (
     SessionUpdateSessionMessage,
     SessionUpdateSessionMessageChunk,
     SessionUpdateSubagentUpdate,
+    SessionUpdateTokenUsage,
     TerminalOutputRequest,
     TerminalOutputResponse,
     ToolCallProgress,
@@ -163,6 +166,7 @@ class AgentSideConnection:
         | SessionUpdateCompactionSummaryChunk
         | SessionUpdatePromptSuggestionsUpdate
         | SessionUpdateCursorUpdate
+        | SessionUpdateTokenUsage
         | SessionUpdateSubagentUpdate
         | SessionUpdateSessionMessage
         | SessionUpdateSessionMessageChunk,
@@ -303,6 +307,14 @@ class AgentSideConnection:
             self._conn,
             CLIENT_METHODS["auth_status_update"],
             AuthStatusUpdateNotification(state=state, accounts=accounts, field_meta=kwargs or None),
+        )
+
+    @param_model(QuotaStatusUpdateNotification)
+    async def quota_status_update(self, pools: list[QuotaPool], **kwargs: Any) -> None:
+        await notify_model(
+            self._conn,
+            CLIENT_METHODS["quota_status_update"],
+            QuotaStatusUpdateNotification(pools=pools, field_meta=kwargs or None),
         )
 
     @param_model(MessageMcpRequest)
