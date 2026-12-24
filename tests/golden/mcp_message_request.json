@@ -1,0 +1,8 @@
+{
+  "serverId": "echo",
+  "requestId": "req-1",
+  "method": "tools/list",
+  "params": {
+    "cursor": "page-2"
+  }
+}

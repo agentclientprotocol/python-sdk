@@ -1,0 +1,10 @@
+{
+  "state": "authenticated",
+  "accounts": [
+    {
+      "label": "Anthropic API key",
+      "active": true,
+      "description": "ANTHROPIC_API_KEY"
+    }
+  ]
+}

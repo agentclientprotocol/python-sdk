@@ -1,0 +1,7 @@
+{
+  "sessionUpdate": "token_usage",
+  "model": "claude-sonnet-4-6",
+  "usage": {
+    "totalTokens": 120
+  }
+}
