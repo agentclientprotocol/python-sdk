@@ -102,8 +102,8 @@ class _TrackedToolCall:
             locations=tuple(loc.model_copy(deep=True) for loc in self.locations)
             if self.locations is not None
             else None,
-            raw_input=self.raw_input,
-            raw_output=self.raw_output,
+            raw_input=deepcopy(self.raw_input),
+            raw_output=deepcopy(self.raw_output),
         )
 
     def to_tool_call_model(self) -> ToolCallUpdate:
@@ -115,8 +115,8 @@ class _TrackedToolCall:
             status=self.status,
             content=_copy_model_list(self.content),
             locations=_copy_model_list(self.locations),
-            raw_input=self.raw_input,
-            raw_output=self.raw_output,
+            raw_input=deepcopy(self.raw_input),
+            raw_output=deepcopy(self.raw_output),
         )
 
     def to_start_model(self) -> ToolCallStart:
@@ -131,8 +131,8 @@ class _TrackedToolCall:
             status=self.status,
             content=_copy_model_list(self.content),
             locations=_copy_model_list(self.locations),
-            raw_input=self.raw_input,
-            raw_output=self.raw_output,
+            raw_input=deepcopy(self.raw_input),
+            raw_output=deepcopy(self.raw_output),
         )
 
     def update(
@@ -173,11 +173,11 @@ class _TrackedToolCall:
             )
             kwargs["locations"] = _copy_model_list(seq_locations)
         if raw_input is not UNSET:
-            self.raw_input = raw_input
-            kwargs["rawInput"] = raw_input
+            self.raw_input = deepcopy(raw_input)
+            kwargs["raw_input"] = deepcopy(self.raw_input)
         if raw_output is not UNSET:
-            self.raw_output = raw_output
-            kwargs["raw_output"] = raw_output
+            self.raw_output = deepcopy(raw_output)
+            kwargs["raw_output"] = deepcopy(self.raw_output)
         return ToolCallProgress(session_update="tool_call_update", tool_call_id=self.tool_call_id, **kwargs)
 
     def append_stream_text(

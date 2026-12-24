@@ -67,6 +67,49 @@ def test_tracker_start_snapshots_incoming_raw_payloads(field: str) -> None:
     assert getattr(notification, field) == {"nested": ["original"]}
 
 
+@pytest.mark.parametrize("field", ["raw_input", "raw_output"])
+def test_tracker_progress_snapshots_and_isolates_raw_payloads(field: str) -> None:
+    tracker = ToolCallTracker()
+    tracker.start("external", title="Run")
+    payload = {"nested": ["updated"]}
+
+    progress = tracker.progress(
+        "external",
+        raw_input=payload if field == "raw_input" else None,
+        raw_output=payload if field == "raw_output" else None,
+    )
+
+    payload["nested"].append("caller mutation")
+    assert getattr(progress, field) == {"nested": ["updated"]}
+    assert getattr(tracker.view("external"), field) == {"nested": ["updated"]}
+
+    getattr(progress, field)["nested"].append("returned mutation")
+    assert getattr(tracker.view("external"), field) == {"nested": ["updated"]}
+
+
+@pytest.mark.parametrize("field", ["raw_input", "raw_output"])
+def test_tracker_isolates_returned_raw_payloads_across_views_and_models(field: str) -> None:
+    tracker = ToolCallTracker()
+    payload = {"nested": ["original"]}
+    start = tracker.start(
+        "external",
+        title="Run",
+        raw_input=payload if field == "raw_input" else None,
+        raw_output=payload if field == "raw_output" else None,
+    )
+
+    getattr(start, field)["nested"].append("start mutation")
+    assert getattr(tracker.view("external"), field) == {"nested": ["original"]}
+
+    view = tracker.view("external")
+    getattr(view, field)["nested"].append("view mutation")
+    assert getattr(tracker.view("external"), field) == {"nested": ["original"]}
+
+    model = tracker.tool_call_model("external")
+    getattr(model, field)["nested"].append("model mutation")
+    assert getattr(tracker.view("external"), field) == {"nested": ["original"]}
+
+
 @pytest.mark.parametrize("payload", [None, False, 0, "text", ["item"]])
 def test_tracker_preserves_json_raw_payload_values(payload: object) -> None:
     tracker = ToolCallTracker()
