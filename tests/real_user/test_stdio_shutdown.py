@@ -66,7 +66,14 @@ async def test_agent_shutdown_after_stdio_eof(runner: str, version: int, blockin
     initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}
 
     async with spawn_stdio_transport(
-        sys.executable, "-W", "error::ResourceWarning", "-c", script, runner, str(blocking)
+        sys.executable,
+        "-W",
+        "error::ResourceWarning",
+        "-c",
+        script,
+        runner,
+        str(blocking),
+        stderr=aio_subprocess.PIPE,
     ) as (reader, writer, process):
         writer.write(json.dumps(initialize).encode() + b"\n")
         await writer.drain()

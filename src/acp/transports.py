@@ -50,7 +50,7 @@ async def spawn_stdio_transport(
     *args: str,
     env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
-    stderr: int | None = aio_subprocess.PIPE,
+    stderr: int | None = None,
     limit: int | None = None,
     shutdown_timeout: float = 2.0,
 ) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter, aio_subprocess.Process]]:
@@ -59,6 +59,10 @@ async def spawn_stdio_transport(
     This mirrors the defensive shutdown behaviour used by the MCP Python SDK:
     close stdin first, wait for graceful exit, then escalate to terminate/kill.
     Stdin closure uses the same timeout as the waits before terminate/kill.
+
+    The child inherits this process's stderr by default. Pass
+    ``stderr=asyncio.subprocess.PIPE`` to capture it, and keep reading
+    ``process.stderr``: once the pipe fills, the child blocks on its next write.
     """
     merged_env = dict(default_environment())
     if env:

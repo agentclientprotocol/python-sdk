@@ -1,3 +1,5 @@
+import asyncio
+import asyncio.subprocess as aio_subprocess
 import os
 import subprocess
 import sys
@@ -42,6 +44,32 @@ async def test_spawn_stdio_transport_custom_limit_handles_large_line() -> None:
     ) as (reader, _writer, _process):
         line = await reader.readline()
         assert len(line) == LARGE_LINE_SIZE + 1
+
+
+@pytest.mark.asyncio
+async def test_spawn_stdio_transport_does_not_block_on_child_stderr() -> None:
+    script = textwrap.dedent(
+        """
+        import sys
+        for i in range(10000):
+            print(f"log line {i}", "y" * 60, file=sys.stderr, flush=True)
+        print("ready", flush=True)
+        """
+    ).strip()
+    async with spawn_stdio_transport(sys.executable, "-c", script) as (reader, _writer, _process):
+        assert await asyncio.wait_for(reader.readline(), timeout=10) == b"ready\n"
+
+
+@pytest.mark.asyncio
+async def test_spawn_stdio_transport_can_still_capture_stderr() -> None:
+    script = 'import sys; sys.stderr.write("oops"); sys.stderr.flush()'
+    async with spawn_stdio_transport(sys.executable, "-c", script, stderr=aio_subprocess.PIPE) as (
+        _reader,
+        _writer,
+        process,
+    ):
+        assert process.stderr is not None
+        assert await asyncio.wait_for(process.stderr.read(), timeout=10) == b"oops"
 
 
 @pytest.mark.asyncio
