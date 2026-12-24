@@ -647,6 +647,7 @@ def test_v2_public_entry_point_is_explicit() -> None:
         "AgentSideConnection",
         "ClientSideConnection",
         "PROTOCOL_VERSION",
+        "WIRE_VALIDATION_CONTEXT",
         "connect_to_agent",
         "run_agent",
         "schema",

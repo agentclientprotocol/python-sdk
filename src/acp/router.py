@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import inspect
 import warnings
 from collections.abc import Awaitable, Callable
@@ -8,6 +9,7 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, TypeAdapter
 
+from acp._deserialize import WIRE_VALIDATION_CONTEXT
 from acp.utils import _RouteMetadata, model_to_kwargs, to_camel_case
 
 from .exceptions import RequestError
@@ -150,7 +152,9 @@ class MessageRouter:
         func, attr, legacy_api = _resolve_handler(obj, attr)
         if func is None:
             return None
-        validate = validate_params or TypeAdapter(request_type).validate_python
+        validate = validate_params or functools.partial(
+            TypeAdapter(request_type).validate_python, context=WIRE_VALIDATION_CONTEXT
+        )
 
         async def wrapper(params: Any) -> Any:
             if legacy_api:
