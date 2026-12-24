@@ -203,6 +203,13 @@ class AgentSideConnection:
             build_request(schema.AuthStatusUpdateNotification, {"state": state, "accounts": accounts}, kwargs),
         )
 
+    @param_model(schema.QuotaStatusUpdateNotification)
+    async def quota_status_update(self, pools: list[schema.QuotaPool], **kwargs: Any) -> None:
+        await self._notify(
+            CLIENT_METHODS["quota_status_update"],
+            build_request(schema.QuotaStatusUpdateNotification, {"pools": pools}, kwargs),
+        )
+
     async def ext_method(self, method: str, params: Any = None) -> Any:
         self._require_initialized(method)
         return await self._conn.send_request(f"_{method}", params)

@@ -2,7 +2,7 @@
 
 > "Preview is the same stage our RFDs go through before we complete them. The work is implemented and ready for broad review. For v2, that means we think the design is settled enough to build on. If you were waiting for the Draft to stop moving before you started, this is the time to start." — [ACP v2 is available in Preview](https://agentclientprotocol.com/announcements/acp-v2-preview)
 
-Protocol v2 bindings and runtime live under `acp.experimental.v2` and track [`schema-v2.0.0-beta.4`](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v2.0.0-beta.4). Connection methods and handlers accept expanded snake_case parameters, nested payloads use `acp.experimental.v2.schema` models, and extra keyword arguments serialize into `_meta`.
+Protocol v2 bindings and runtime live under `acp.experimental.v2` and track [`schema-v2.0.0-beta.9`](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v2.0.0-beta.9). Connection methods and handlers accept expanded snake_case parameters, nested payloads use `acp.experimental.v2.schema` models, and extra keyword arguments serialize into `_meta`.
 
 ## Client and agent usage
 

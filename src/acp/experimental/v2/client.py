@@ -213,6 +213,13 @@ class ClientSideConnection:
             ),
         )
 
+    @param_model(schema.RewindSessionRequest)
+    async def rewind_session(self, session_id: str, cursor_id: str, **kwargs: Any) -> schema.RewindSessionResponse:
+        return await self._request(
+            AGENT_METHODS["session_rewind"],
+            build_request(schema.RewindSessionRequest, {"session_id": session_id, "cursor_id": cursor_id}, kwargs),
+        )
+
     @param_model(schema.ResumeSessionRequest)
     async def resume_session(
         self,
@@ -302,6 +309,10 @@ class ClientSideConnection:
     @param_model(schema.AuthStatusRequest)
     async def auth_status(self, **kwargs: Any) -> schema.AuthStatusResponse:
         return await self._request(AGENT_METHODS["auth_status"], build_request(schema.AuthStatusRequest, {}, kwargs))
+
+    @param_model(schema.QuotaStatusRequest)
+    async def quota_status(self, **kwargs: Any) -> schema.QuotaStatusResponse:
+        return await self._request(AGENT_METHODS["quota_status"], build_request(schema.QuotaStatusRequest, {}, kwargs))
 
     @param_model(schema.ArchiveSessionRequest)
     async def archive_session(self, session_id: str, **kwargs: Any) -> schema.ArchiveSessionResponse:
