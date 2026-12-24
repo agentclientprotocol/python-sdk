@@ -64,9 +64,12 @@ class _AgentNegotiationHandler:
         self,
         v1_agent: V1AgentFactory | None,
         v2_agent: V2AgentFactory | None,
+        *,
+        use_unstable_protocol: bool = False,
     ) -> None:
         self._v1_agent = v1_agent
         self._v2_agent = v2_agent
+        self._use_unstable_protocol = use_unstable_protocol
         self._connection: Connection | None = None
         self._candidates: dict[int, tuple[V1AgentSideConnection | V2AgentSideConnection, MethodHandler]] = {}
         self._selected: MethodHandler | None = None
@@ -149,7 +152,11 @@ class _AgentNegotiationHandler:
         if version == v2.PROTOCOL_VERSION and self._v2_agent is not None:
             candidate = V2AgentSideConnection.attach(self._v2_agent, connection)
         elif self._v1_agent is not None:
-            candidate = V1AgentSideConnection.attach(self._v1_agent, connection)
+            candidate = V1AgentSideConnection.attach(
+                self._v1_agent,
+                connection,
+                use_unstable_protocol=self._use_unstable_protocol,
+            )
         else:
             raise RuntimeError("No agent factory configured for selected protocol")
         self._candidates[version] = candidate
@@ -181,11 +188,13 @@ class AgentProtocolRouter:
         *,
         v1: V1AgentFactory | None = None,
         v2: V2AgentFactory | None = None,
+        use_unstable_protocol: bool = False,
     ) -> None:
         if v1 is None and v2 is None:
             raise ValueError("Configure at least one ACP protocol implementation")
         self._v1 = v1
         self._v2 = v2
+        self._use_unstable_protocol = use_unstable_protocol
 
     def connect(
         self,
@@ -203,7 +212,11 @@ class AgentProtocolRouter:
         listening: bool = True,
         **connection_kwargs: Any,
     ) -> AgentProtocolConnection:
-        handler = _AgentNegotiationHandler(self._v1, self._v2)
+        handler = _AgentNegotiationHandler(
+            self._v1,
+            self._v2,
+            use_unstable_protocol=self._use_unstable_protocol,
+        )
         connection = open_connection(
             handler,
             input_stream,

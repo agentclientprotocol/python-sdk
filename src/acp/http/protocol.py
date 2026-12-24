@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..experimental.v2.meta import AGENT_METHODS as V2_AGENT_METHODS
 from ..meta import AGENT_METHODS
 
 __all__ = [
@@ -50,19 +51,27 @@ RESUME_SESSION_METHOD = AGENT_METHODS["session_resume"]
 # need not echo the ID, so both peers take it from the request.
 SESSION_ATTACH_METHODS = frozenset({LOAD_SESSION_METHOD, RESUME_SESSION_METHOD})
 
-# Agent methods that operate on an *already-established* session and therefore
-# require the ``Acp-Session-Id`` header on POST + session-scoped routing of their
-# response on GET.  Methods that mint/attach a session id (``session/new``,
-# ``session/load``, ``session/fork``, ``session/resume``) are deliberately
-# excluded: per the RFD their responses come back on the connection-scoped stream
-# because the client does not yet have the session-scoped stream open.
-# ``session/list`` is connection-level.
+# Agent methods whose params require ``sessionId`` in v1 or v2 and therefore
+# require the ``Acp-Session-Id`` header on POST. ``session/options`` is
+# excluded because its ``sessionId`` parameter is optional; ``session/new`` and
+# ``session/list`` are connection-level.
 _SESSION_SCOPED_METHODS = frozenset({
-    AGENT_METHODS["session_set_mode"],
-    AGENT_METHODS["session_set_config_option"],
-    AGENT_METHODS["session_prompt"],
+    AGENT_METHODS["session_archive"],
     AGENT_METHODS["session_cancel"],
     AGENT_METHODS["session_close"],
+    AGENT_METHODS["session_delete"],
+    AGENT_METHODS["session_fork"],
+    AGENT_METHODS["session_load"],
+    AGENT_METHODS["session_prompt"],
+    AGENT_METHODS["session_resume"],
+    AGENT_METHODS["session_set_config_option"],
+    AGENT_METHODS["session_set_mode"],
+    AGENT_METHODS["session_set_title"],
+    AGENT_METHODS["session_status"],
+    AGENT_METHODS["session_unarchive"],
+    V2_AGENT_METHODS["session_rewind"],
+    V2_AGENT_METHODS["terminal_cancel"],
+    V2_AGENT_METHODS["tool_call_cancel"],
 })
 
 
