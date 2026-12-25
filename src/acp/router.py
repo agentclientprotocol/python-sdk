@@ -72,6 +72,8 @@ class Route:
                 stacklevel=3,
             )
             raise RequestError.method_not_found(self.method)
+        if self.kind == "request" and params is None:
+            params = {}
         result = await self.func(params)
         if self.adapt_result is not None and self.kind == "request":
             return self.adapt_result(result)
