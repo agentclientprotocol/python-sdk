@@ -69,7 +69,126 @@ Connections handle `$/cancel_request` automatically:
 - Cancelling a task awaiting an outgoing request sends a best-effort `$/cancel_request` to the peer and raises `asyncio.CancelledError` locally.
 - Receiving `$/cancel_request` cancels the handler task; if the handler catches `asyncio.CancelledError` and returns a value, that result is sent back, otherwise the peer receives `-32800` (`Request cancelled`).
 
-Use `conn.cancel(session_id=...)` (`session/cancel`) to stop active work inside a prompt turn.
+### Cancel pending permissions for one session
+
+`conn.cancel(session_id)` sends `session/cancel` to stop a prompt turn. [The v1 cancellation rules](https://github.com/agentclientprotocol/agent-client-protocol/blob/5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd/docs/protocol/v1/cancellation.mdx#L42) also require the client to answer every pending `session/request_permission` in that session with `cancelled`. Don't wait for the agent to send `$/cancel_request`.
+
+Wire the Stop button to `client.cancel_turn(conn, session_id)`. Give each dialog its own future and group them by `session_id`, since sessions can reuse a `tool_call_id`. Resolve the futures **before** awaiting the send. This preserves earlier choices and ignores clicks that arrive while the notification is in flight.
+
+Save this example as `permissions.py` and run `uv run python permissions.py` from the SDK checkout. The demo simulates two active sessions. Replace `show_dialog` with your UI's function that displays the options, calls `select` on the asyncio event loop when the user clicks, and returns a function to close the dialog.
+
+```python
+import asyncio
+from collections.abc import Callable
+from typing import Any
+
+from acp import Agent, Client, PromptResponse, RequestPermissionResponse, connect_to_agent
+from acp._transport import memory_transport_pair
+from acp.agent.connection import AgentSideConnection
+from acp.schema import AllowedOutcome, DeniedOutcome, PermissionOption, TextContentBlock, ToolCallUpdate
+
+Select = Callable[[PermissionOption], None]
+Close = Callable[[], None]
+ShowDialog = Callable[[str, ToolCallUpdate, list[PermissionOption], Select], Close]
+
+
+class PermissionClient(Client):
+    def __init__(self, show_dialog: ShowDialog) -> None:
+        self.show_dialog = show_dialog
+        self.pending: dict[str, set[asyncio.Future[PermissionOption | None]]] = {}
+
+    async def request_permission(
+        self, session_id: str, tool_call: ToolCallUpdate, options: list[PermissionOption], **kwargs: Any
+    ) -> RequestPermissionResponse:
+        choice: asyncio.Future[PermissionOption | None] = asyncio.get_running_loop().create_future()
+
+        def select(option: PermissionOption) -> None:
+            if not choice.done():
+                choice.set_result(option)
+
+        close = self.show_dialog(session_id, tool_call, options, select)
+        pending = self.pending.setdefault(session_id, set())
+        pending.add(choice)
+        try:
+            option = await choice
+            if option is None:
+                return RequestPermissionResponse(outcome=DeniedOutcome())
+            return RequestPermissionResponse(outcome=AllowedOutcome(option_id=option.option_id))
+        finally:
+            pending.remove(choice)
+            if not pending:
+                del self.pending[session_id]
+            close()
+
+    async def cancel_turn(self, conn: Agent, session_id: str) -> None:
+        for choice in self.pending.get(session_id, ()):
+            if not choice.done():
+                choice.set_result(None)
+        await conn.cancel(session_id)
+
+
+class DemoAgent(Agent):
+    def __init__(self) -> None:
+        self.cancelled = {"A": asyncio.Event(), "B": asyncio.Event()}
+
+    def on_connect(self, conn: Client) -> None:
+        self.conn = conn
+
+    async def cancel(self, session_id: str, **kwargs: Any) -> None:
+        self.cancelled[session_id].set()
+
+    async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
+        async def ask(tool_id: str) -> None:
+            reply = await self.conn.request_permission(
+                session_id=session_id,
+                tool_call=ToolCallUpdate(tool_call_id=tool_id),
+                options=[PermissionOption(option_id="allow", name="Allow", kind="allow_once")],
+            )
+            print(session_id, tool_id, reply.outcome.outcome)
+
+        tools = ["read", "write"] if session_id == "A" else ["read"]
+        await asyncio.gather(*(ask(tool) for tool in tools))
+        cancelled = self.cancelled[session_id].is_set()
+        return PromptResponse(stop_reason="cancelled" if cancelled else "end_turn")
+
+
+async def main() -> None:
+    opened = asyncio.Event()
+    dialogs: dict[tuple[str, str], Callable[[], None]] = {}
+
+    def show_dialog(session_id: str, tool: ToolCallUpdate, options: list[PermissionOption], select: Select) -> Close:
+        key = (session_id, tool.tool_call_id)
+        dialogs[key] = lambda: select(options[0])
+        if len(dialogs) == 3:
+            opened.set()
+
+        def close() -> None:
+            del dialogs[key]
+
+        return close
+
+    agent = DemoAgent()
+    client = PermissionClient(show_dialog)
+    server, transport = memory_transport_pair()
+    async with AgentSideConnection(agent, server), connect_to_agent(client, transport) as conn:
+        prompt_a = asyncio.create_task(conn.prompt("A", [TextContentBlock(text="Edit")]))
+        prompt_b = asyncio.create_task(conn.prompt("B", [TextContentBlock(text="Read")]))
+        await opened.wait()
+        late_click = dialogs["A", "read"]
+        await client.cancel_turn(conn, "A")
+        await agent.cancelled["A"].wait()
+        late_click()
+        await prompt_a
+        dialogs["B", "read"]()
+        await prompt_b
+        print("Open dialogs:", len(dialogs), "Sessions with pending requests:", len(client.pending))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Both requests in A print `cancelled` in either order. B's `read` request prints `selected`. Both counts end at zero.
 
 ## Extension methods
 
