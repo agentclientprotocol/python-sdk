@@ -15,6 +15,7 @@ import pytest
 
 from acp import RequestError, connect_to_agent
 from acp._sse import parse_sse_stream
+from acp.connection import StreamDirection, StreamEvent
 from acp.http.asgi import create_asgi_app
 from acp.http.client import create_http_stream
 from acp.http.protocol import CONNECTION_ID_HEADER, CONTENT_TYPE_SSE, SESSION_ID_HEADER
@@ -25,12 +26,15 @@ from acp.schema import (
     InitializeResponse,
     LoadSessionResponse,
     NewSessionResponse,
+    PermissionOption,
     PromptResponse,
     RequestPermissionResponse,
     ResumeSessionResponse,
     TextContentBlock,
 )
 from acp.ws.client import create_websocket_stream
+from examples.http_client import ExampleClient as HttpClient
+from examples.ws_client import ExampleClient as WebSocketClient
 from tests.conftest import TestAgent, TestClient
 
 
@@ -39,6 +43,8 @@ class _LoopbackAgent(TestAgent):
         super().__init__()
         self._conn: Any = None
         self.ask_permission = False
+        self.options = [PermissionOption(option_id="allow", name="Allow", kind="allow_once")]
+        self.permission: RequestPermissionResponse | None = None
 
     def on_connect(self, conn: Any) -> None:
         self._conn = conn
@@ -55,10 +61,10 @@ class _LoopbackAgent(TestAgent):
             update={"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}},
         )
         if self.ask_permission:
-            await self._conn.request_permission(
+            self.permission = await self._conn.request_permission(
                 session_id=session_id,
                 tool_call={"toolCallId": "t1", "title": "run"},
-                options=[{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+                options=self.options,
             )
         return PromptResponse(stop_reason="end_turn")
 
@@ -220,6 +226,86 @@ async def test_ws_loopback_prompt_streams_and_permission(serve_asgi) -> None:
         assert client.updates, "expected a session/update notification over WS"
         assert client.permission_requested, "expected a server->client permission request"
     finally:
+        await conn.close()
+        await transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize(
+    ("reverse", "choice", "expected_id"),
+    [
+        (False, "2", "deny-run"),
+        (True, "2", "allow"),
+        (True, "1", "deny-run"),
+        (False, "", None),
+        (False, "EOF", None),
+        (False, "0", None),
+        (False, None, None),
+    ],
+)
+async def test_example_permission_loopback(
+    protocol: str, reverse: bool, choice: str | None, expected_id: str | None, serve_asgi, monkeypatch, tmp_path
+) -> None:
+    agent = _LoopbackAgent()
+    agent.ask_permission = True
+    agent.options.append(PermissionOption(option_id="deny-run", name="Reject", kind="reject_once"))
+    if reverse:
+        agent.options.reverse()
+    if choice is None:
+        agent.options.clear()
+
+    loop = asyncio.get_running_loop()
+    requested = asyncio.Event()
+    release = asyncio.Event()
+
+    def read_choice(prompt: str) -> str:
+        loop.call_soon_threadsafe(requested.set)
+        assert choice is not None
+        assert (prompt.index("Reject") < prompt.index("Allow")) == reverse
+        asyncio.run_coroutine_threadsafe(release.wait(), loop).result(timeout=5)
+        if choice == "EOF":
+            raise EOFError
+        return choice
+
+    monkeypatch.setattr("builtins.input", read_choice)
+    server = await serve_asgi(_make_app(agent))
+    transport = (
+        create_http_stream(server.http_url) if protocol == "http" else await create_websocket_stream(server.ws_url)
+    )
+    wire: list[StreamEvent] = []
+    client = HttpClient() if protocol == "http" else WebSocketClient()
+    conn = connect_to_agent(client, transport, observers=[wire.append])
+    prompt = None
+    try:
+        await conn.initialize(protocol_version=1)
+        session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+        prompt = asyncio.create_task(conn.prompt(session_id=session.session_id, prompt=[]))
+        if choice is not None:
+            await asyncio.wait_for(requested.wait(), timeout=5)
+            assert not prompt.done()
+            assert agent.permission is None
+            release.set()
+        result = await asyncio.wait_for(prompt, timeout=10)
+        assert result.stop_reason == "end_turn"
+        assert requested.is_set() == bool(agent.options)
+        assert agent.permission is not None
+        outcome = agent.permission.outcome
+        if expected_id is None:
+            assert outcome.outcome == "cancelled"
+        else:
+            assert outcome.outcome == "selected"
+            assert outcome.option_id == expected_id
+        (request,) = [event.message for event in wire if event.message.get("method") == "session/request_permission"]
+        (reply,) = [
+            event.message for event in wire if event.direction == StreamDirection.OUTGOING and "result" in event.message
+        ]
+        assert reply["id"] == request["id"]
+    finally:
+        release.set()
+        if prompt is not None:
+            prompt.cancel()
+            await asyncio.gather(prompt, return_exceptions=True)
         await conn.close()
         await transport.close()
 
