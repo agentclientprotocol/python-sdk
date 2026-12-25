@@ -12,7 +12,7 @@ import httpx2
 import pytest
 
 from acp import RequestError
-from acp.connection import Connection
+from acp.connection import Connection, StreamDirection, StreamEvent
 from acp.http.client import AcpHttpStatusError, create_http_stream
 from acp.http.protocol import CONNECTION_ID_HEADER, CONTENT_TYPE_JSON, SESSION_ID_HEADER
 
@@ -321,8 +321,11 @@ async def _session_connection(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("close", [False, True], ids=["connection-eof", "local-close"])
-async def test_http_connection_eof_interrupts_session_post(close: bool) -> None:
+@pytest.mark.parametrize(
+    ("method", "close"),
+    [("session/prompt", False), ("session/prompt", True), ("session/resume", False), ("session/fork", True)],
+)
+async def test_http_connection_eof_interrupts_session_post(method: str, close: bool) -> None:
     server = FakeServer()
     posted = asyncio.Event()
 
@@ -331,7 +334,7 @@ async def test_http_connection_eof_interrupts_session_post(close: bool) -> None:
         await asyncio.Future()
 
     async with _session_connection(server, stall) as conn:
-        prompt = asyncio.create_task(conn.send_request("session/prompt", {"sessionId": "A"}))
+        request = asyncio.create_task(conn.send_request(method, {"sessionId": "A"}))
         try:
             await asyncio.wait_for(posted.wait(), 1)
             if close:
@@ -339,10 +342,50 @@ async def test_http_connection_eof_interrupts_session_post(close: bool) -> None:
             else:
                 server.conn_stream.put_nowait(None)
             with pytest.raises(ConnectionError, match="Connection closed"):
-                await asyncio.wait_for(prompt, 1)
+                await asyncio.wait_for(request, 1)
         finally:
-            prompt.cancel()
-            await asyncio.gather(prompt, return_exceptions=True)
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_http_session_eof_during_eager_first_get() -> None:
+    eager_factory = getattr(asyncio, "eager_task_factory", None)
+    if eager_factory is None:
+        pytest.skip("asyncio.eager_task_factory requires Python 3.12+")
+
+    server = FakeServer()
+    server.session_streams["B"] = asyncio.Queue()
+    server.session_streams["B"].put_nowait(None)
+    transport, client = _make_transport(server)
+    async with client, Connection(_noop, transport) as conn:
+        await asyncio.wait_for(conn.send_request("initialize", {}), 1)
+        loop = asyncio.get_running_loop()
+        previous_factory = loop.get_task_factory()
+        loop.set_task_factory(eager_factory)
+        try:
+            with pytest.raises(RequestError, match="Session SSE stream closed"):
+                await asyncio.wait_for(conn.send_request("session/delete", {"sessionId": "B"}), 1)
+        finally:
+            loop.set_task_factory(previous_factory)
+
+
+@pytest.mark.asyncio
+async def test_http_session_eof_after_resume_reply_keeps_session_detached() -> None:
+    server = FakeServer()
+
+    async def on_post(message: dict[str, Any]) -> None:
+        if message["method"] == "session/resume":
+            server.push_session("A", {"jsonrpc": "2.0", "id": message["id"], "result": {}})
+        server.session_streams["A"].put_nowait(None)
+
+    async with _session_connection(server, on_post) as conn:
+        with pytest.raises(RequestError, match="Session SSE stream closed"):
+            await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
+        assert await asyncio.wait_for(conn.send_request("session/resume", {"sessionId": "A", "cwd": "/"}), 1) == {}
+        with pytest.raises(RequestError, match="Session SSE stream closed"):
+            await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
+        assert [post["method"] for post in server.posts].count("session/prompt") == 1
 
 
 @pytest.mark.asyncio
@@ -364,19 +407,22 @@ async def test_http_session_eof_during_post_and_cancelled_reattach() -> None:
     loads: asyncio.Queue[int] = asyncio.Queue()
     cancellations: asyncio.Queue[int] = asyncio.Queue()
 
+    def observe(event: StreamEvent) -> None:
+        if event.direction == StreamDirection.OUTGOING and event.message.get("method") == "session/load":
+            loads.put_nowait(event.message["id"])
+
     async def on_post(message: dict[str, Any]) -> None:
         if message["method"] == "session/prompt":
             server.session_streams["A"].put_nowait(None)
             # EOF must settle the request even while the POST acknowledgement is stalled.
             await asyncio.Future()
-        elif message["method"] == "session/load":
-            loads.put_nowait(message["id"])
         elif message["method"] == "$/cancel_request":
             cancellations.put_nowait(message["params"]["requestId"])
         elif message["method"] == "session/list":
             server.push_conn({"jsonrpc": "2.0", "id": message["id"], "result": {"sessions": []}})
 
     async with _session_connection(server, on_post) as conn:
+        conn.add_observer(observe)
         with pytest.raises(RequestError, match="Session SSE stream closed"):
             await asyncio.wait_for(conn.send_request("session/prompt", {"sessionId": "A"}), 1)
 
@@ -603,6 +649,7 @@ async def test_client_sends_session_header_for_all_session_params_and_responses(
             (3, "session/rewind", {"sessionId": "s-1", "cursorId": "c-1"}),
             (4, "session/options", {"cwd": "/", "sessionId": "s-1"}),
             (5, "session/options", {"cwd": "/"}),
+            (99, "session/prompt", {"sessionId": "s-perm"}),
         ):
             await transport.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
 
@@ -622,6 +669,10 @@ async def test_client_sends_session_header_for_all_session_params_and_responses(
         }
         server.push_conn(perm_req)
         assert await asyncio.wait_for(transport.receive(), timeout=1) == perm_req
+        server.session_streams["s-perm"].put_nowait(None)
+        failure = await asyncio.wait_for(transport.receive(), timeout=1)
+        assert failure is not None and failure["id"] == 99
+        assert failure["error"]["data"] == {"sessionId": "s-perm"}
 
         await transport.send({"jsonrpc": "2.0", "id": 99, "result": {"outcome": {"outcome": "cancelled"}}})
         assert server.post_headers[-1].get(SESSION_ID_HEADER.lower()) == "s-perm"

@@ -68,7 +68,7 @@ def _session_stream_error(session_id: str) -> RequestError:
 @dataclass
 class _SessionRequest:
     request_id: int | str | None
-    session_id: str
+    session_id: str | None
     post: asyncio.Task[None] | None
     stream_closed: bool = False
     response_received: bool = False
@@ -132,20 +132,17 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
             return
         method = message.get("method")
         session_id = session_id_from_params(message.get("params"))
-        if "id" not in message or session_id is None or method is None or method == AGENT_METHODS["session_fork"]:
+        if "id" not in message or session_id is None or method is None:
             await self._send_post(message)
             return
         key = message_id_key(message["id"])
-        if method not in SESSION_ATTACH_METHODS:
-            await self._send_session_request(message, key, session_id)
-            return
-
-        self._pending_loads[key] = _SessionAttachment(session_id, managed_by_connection)
-        try:
-            await self._send_post(message)
-        except BaseException:
-            self._pending_loads.pop(key, None)
-            raise
+        if method in SESSION_ATTACH_METHODS:
+            self._pending_loads[key] = _SessionAttachment(session_id, managed_by_connection)
+        elif method == AGENT_METHODS["session_fork"]:
+            session_id = None
+        elif session_id in self._detached_sessions:
+            raise _session_stream_error(session_id)
+        await self._send_session_request(message, key, session_id)
 
     async def receive(self) -> dict[str, Any] | None:
         item = await self._inbox.get()
@@ -203,10 +200,13 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
         # Open the connection-scoped SSE stream.
         self._open_stream(session_id=None)
 
-    async def _send_session_request(self, message: dict[str, Any], key: str, session_id: str) -> None:
-        if session_id in self._detached_sessions:
-            raise _session_stream_error(session_id)
-        post = asyncio.create_task(self._send_post(message))
+    async def _send_session_request(self, message: dict[str, Any], key: str, session_id: str | None) -> None:
+        async def post_when_registered() -> None:
+            if key not in self._pending_session_requests:
+                await asyncio.sleep(0)
+            await self._send_post(message)
+
+        post = asyncio.create_task(post_when_registered())
         pending = _SessionRequest(message["id"], session_id, post)
         self._pending_session_requests[key] = pending
         try:
@@ -217,12 +217,13 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
                 post.result()
         except BaseException:
             self._pending_session_requests.pop(key, None)
+            self._pending_loads.pop(key, None)
             raise
         finally:
             pending.post = None
             if pending.response_received:
                 self._pending_session_requests.pop(key, None)
-        if pending.stream_closed and not pending.response_received:
+        if session_id is not None and pending.stream_closed and not pending.response_received:
             raise _session_stream_error(session_id)
 
     async def _send_post(self, message: dict[str, Any]) -> None:
@@ -300,8 +301,11 @@ class _HttpStreamTransport(_RequestLifecycleTransport):
 
         self._session_streams.discard(session_id)
         self._detached_sessions.add(session_id)
+        for key, attachment in list(self._pending_loads.items()):
+            if attachment.session_id == session_id and attachment.received_result is not None:
+                del self._pending_loads[key]
         for key, pending in list(self._pending_session_requests.items()):
-            if pending.session_id != session_id:
+            if pending.session_id != session_id or key in self._pending_loads:
                 continue
             del self._pending_session_requests[key]
             if pending.post is not None:
