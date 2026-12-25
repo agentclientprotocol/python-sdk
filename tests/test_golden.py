@@ -80,6 +80,7 @@ from acp.schema import (
     UserMessageChunk,
     WriteTextFileRequest,
 )
+from acp.utils import serialize_params
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
 
@@ -437,6 +438,64 @@ def test_parent_addressed_subagent_update_golden(
     assert type(decoded.update) is type(notification.update)
     assert isinstance(decoded.update, SessionUpdateSubagentUpdate | v2.schema.SessionSubagentUpdate)
     assert decoded.update.session_id == "child"
+
+
+@pytest.mark.parametrize(
+    ("base", "v2_base", "tag", "required", "clear", "array_field"),
+    [
+        (
+            v1.SubagentUpdate,
+            v2.schema.SubagentUpdate,
+            "subagent_update",
+            {"sessionId": "child"},
+            {
+                "title": None,
+                "description": None,
+                "capabilities": None,
+                "state": None,
+                "cwd": None,
+                "additionalDirectories": None,
+                "_meta": None,
+            },
+            "additionalDirectories",
+        ),
+        (
+            v1.SessionMessage,
+            v2.schema.SessionMessage,
+            "session_message",
+            {"messageId": "msg"},
+            {
+                "senderSessionId": None,
+                "recipientSessionId": None,
+                "senderMessageId": None,
+                "recipientMessageId": None,
+                "content": None,
+                "_meta": None,
+            },
+            "content",
+        ),
+        (
+            v1.CompactionUpdate,
+            v2.schema.CompactionUpdate,
+            "compaction_update",
+            {"compactionId": "compact", "status": "completed"},
+            {"summary": None, "error": None, "_meta": None},
+            "summary",
+        ),
+    ],
+    ids=["subagent", "session-message", "compaction"],
+)
+def test_v1_session_patch_wire_roundtrip(base, v2_base, tag, required, clear, array_field) -> None:
+    for patch in ({}, clear, {array_field: []}):
+        fields = {**required, **patch}
+        assert serialize_params(base.model_validate(fields)) == fields
+        params = {"sessionId": "parent", "update": {"sessionUpdate": tag, **fields}}
+        notification = SessionNotification.model_validate(params, context=WIRE_VALIDATION_CONTEXT)
+        assert serialize_params(notification) == params
+
+    v2_patch = v2_base.model_validate({**required, **clear})
+    assert v2_patch.model_dump(by_alias=True, exclude_none=True) == required
+    assert v2_patch.model_dump(by_alias=True, exclude_unset=True) == {**required, **clear}
 
 
 def test_generated_field_descriptions_are_introspectable() -> None:

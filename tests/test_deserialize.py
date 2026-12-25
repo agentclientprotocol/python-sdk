@@ -30,6 +30,7 @@ from acp.schema import (
     UsageUpdate,
     WriteTextFileRequest,
 )
+from acp.utils import serialize_params
 
 
 def test_meta_is_salvaged_to_none_on_wire() -> None:
@@ -58,6 +59,16 @@ def test_default_on_error_field_is_salvaged_on_wire() -> None:
 
     with pytest.raises(ValidationError):
         ToolCallLocation.model_validate({"path": "/p", "line": "nan"})
+
+
+def test_defaulted_session_patch_fields_are_not_forwarded_as_clears() -> None:
+    message = {"sessionUpdate": "session_message", "messageId": "msg", "recipientSessionId": None}
+    notification = SessionNotification.model_validate(
+        {"sessionId": "parent", "update": {**message, "senderSessionId": 42, "content": {}, "_meta": "bad"}},
+        context=WIRE_VALIDATION_CONTEXT,
+    )
+    assert notification.update.model_fields_set == {"session_update", "message_id", "recipient_session_id"}
+    assert serialize_params(notification)["update"] == message
 
 
 def test_skip_invalid_items_on_generated_model() -> None:

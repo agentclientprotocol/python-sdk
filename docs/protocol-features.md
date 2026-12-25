@@ -12,6 +12,18 @@ await run_agent(MyAgent(), use_unstable_protocol=True)
 
 Check the peer's advertised capabilities from `initialize` before calling optional or unstable methods. Unimplemented request handlers return JSON-RPC method-not-found (`-32601`).
 
+## Session update patches
+
+In `subagent_update`, `session_message`, and `compaction_update`, omit a patch field to keep its current value or pass `None` to clear it. This also applies to `field_meta` (`_meta`) on the update itself. When the client advertises `subagents`, the agent can clear a child's title by sending an update to its parent.
+
+```python
+from acp.schema import SessionUpdateSubagentUpdate
+
+await client.session_update("parent", SessionUpdateSubagentUpdate(session_id="child", title=None))
+```
+
+On receipt, check `"title" in update.model_fields_set` before applying `update.title`. Both an omitted title and a cleared title read as `None`.
+
 ## Session notices
 
 When a client advertises `ClientCapabilities(session=ClientSessionCapabilities(notices=NoticeCapabilities()))`, agents can send live advisory notices outside session history:
