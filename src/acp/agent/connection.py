@@ -6,6 +6,7 @@ from typing import Any, Literal, cast, final
 
 from pydantic import TypeAdapter
 
+from .._deserialize import WIRE_VALIDATION_CONTEXT
 from .._transport import Transport
 from ..connection import Connection, MethodHandler
 from ..interfaces import Agent
@@ -42,6 +43,8 @@ from ..schema import (
     MessageMcpRequest,
     MessageMcpResponse,
     PermissionOption,
+    QuotaPool,
+    QuotaStatusUpdateNotification,
     ReadTextFileRequest,
     ReadTextFileResponse,
     ReleaseTerminalRequest,
@@ -58,6 +61,7 @@ from ..schema import (
     SessionUpdateSessionMessage,
     SessionUpdateSessionMessageChunk,
     SessionUpdateSubagentUpdate,
+    SessionUpdateTokenUsage,
     TerminalOutputRequest,
     TerminalOutputResponse,
     ToolCallProgress,
@@ -162,6 +166,7 @@ class AgentSideConnection:
         | SessionUpdateCompactionSummaryChunk
         | SessionUpdatePromptSuggestionsUpdate
         | SessionUpdateCursorUpdate
+        | SessionUpdateTokenUsage
         | SessionUpdateSubagentUpdate
         | SessionUpdateSessionMessage
         | SessionUpdateSessionMessageChunk,
@@ -277,7 +282,7 @@ class AgentSideConnection:
     async def create_elicitation(self, message: str, mode: ElicitationMode, **kwargs: Any) -> CreateElicitationResponse:
         request = _create_elicitation_request(message, mode, kwargs or None)
         response = await self._conn.send_request(CLIENT_METHODS["elicitation_create"], serialize_params(request))
-        return _CREATE_ELICITATION_RESPONSE_ADAPTER.validate_python(response)
+        return _CREATE_ELICITATION_RESPONSE_ADAPTER.validate_python(response, context=WIRE_VALIDATION_CONTEXT)
 
     @param_model(CompleteElicitationNotification)
     async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None:
@@ -302,6 +307,14 @@ class AgentSideConnection:
             self._conn,
             CLIENT_METHODS["auth_status_update"],
             AuthStatusUpdateNotification(state=state, accounts=accounts, field_meta=kwargs or None),
+        )
+
+    @param_model(QuotaStatusUpdateNotification)
+    async def quota_status_update(self, pools: list[QuotaPool], **kwargs: Any) -> None:
+        await notify_model(
+            self._conn,
+            CLIENT_METHODS["quota_status_update"],
+            QuotaStatusUpdateNotification(pools=pools, field_meta=kwargs or None),
         )
 
     @param_model(MessageMcpRequest)
@@ -329,7 +342,7 @@ class AgentSideConnection:
                 )
             ),
         )
-        return _MCP_RESPONSE_ADAPTER.validate_python(response)
+        return _MCP_RESPONSE_ADAPTER.validate_python(response, context=WIRE_VALIDATION_CONTEXT)
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         return await self._conn.send_request(f"_{method}", params)

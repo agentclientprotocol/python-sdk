@@ -54,6 +54,7 @@ from acp.schema import (
     SessionUpdateSessionMessage,
     SessionUpdateSessionMessageChunk,
     SessionUpdateSubagentUpdate,
+    SessionUpdateTokenUsage,
     TerminalOutputResponse,
     TerminalToolCallContent,
     TextContentBlock,
@@ -148,6 +149,7 @@ class GeminiClient(Client):
         | SessionUpdateCompactionSummaryChunk
         | SessionUpdatePromptSuggestionsUpdate
         | SessionUpdateCursorUpdate
+        | SessionUpdateTokenUsage
         | SessionUpdateSubagentUpdate
         | SessionUpdateSessionMessage
         | SessionUpdateSessionMessageChunk,

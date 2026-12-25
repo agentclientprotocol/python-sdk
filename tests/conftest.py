@@ -138,6 +138,7 @@ class TestClient:
         self.elicitation_requests: list[tuple[str, ElicitationMode, dict[str, Any]]] = []
         self.completed_elicitations: list[CompleteElicitationNotification] = []
         self.auth_status_updates: list[dict[str, Any]] = []
+        self.quota_status_updates: list[dict[str, Any]] = []
         self.ext_calls: list[tuple[str, dict]] = []
         self.ext_notes: list[tuple[str, dict]] = []
         self._agent_conn = None
@@ -238,6 +239,9 @@ class TestClient:
 
     async def auth_status_update(self, state: str, accounts: list[Any] | None = None, **kwargs: Any) -> None:
         self.auth_status_updates.append({"state": state, "accounts": accounts, **kwargs})
+
+    async def quota_status_update(self, pools: list[Any], **kwargs: Any) -> None:
+        self.quota_status_updates.append({"pools": pools, **kwargs})
 
     async def mcp_message(
         self, server_id: str, request_id: str, method: str, params: dict[str, Any] | None = None, **kwargs: Any

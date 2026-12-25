@@ -5,6 +5,7 @@ from typing import Any, ClassVar, Literal, get_args, get_origin
 import pydantic
 from pydantic import (
     ConfigDict,
+    ModelWrapValidatorHandler,
     SerializationInfo,
     SerializerFunctionWrapHandler,
     ValidationInfo,
@@ -14,7 +15,7 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_snake
 
-from ._deserialize import use_default_on_error
+from ._deserialize import is_wire_validation, track_defaulted_fields, use_default_on_error
 
 ElicitationContent = dict[str, str | int | float | bool | list[str]]
 
@@ -22,7 +23,14 @@ ElicitationContent = dict[str, str | int | float | bool | list[str]]
 class BaseModel(pydantic.BaseModel):
     """Runtime behavior shared by generated ACP schema models."""
 
-    _preserved_null_fields: ClassVar[dict[str, str]] = {"McpResultResponse": "result", "McpError": "data"}
+    _preserved_null_fields: ClassVar[dict[str, tuple[str, ...]]] = {
+        "McpResultResponse": ("result",),
+        "McpError": ("data",),
+        "SessionInfoUpdate": ("title", "updated_at"),
+        "SessionInfoUpdateBase": ("title", "updated_at"),
+        "UsageUpdate": ("cumulative_usage",),
+        "UsageUpdateBase": ("cumulative_usage",),
+    }
 
     _reserved_tags: ClassVar[dict[str, tuple[str, frozenset[str]]]] = {
         "CreateOtherSessionElicitationRequest": ("mode", frozenset({"form", "url"})),
@@ -52,16 +60,17 @@ class BaseModel(pydantic.BaseModel):
         info: SerializationInfo,
     ) -> Any:
         data = handler(self)
-        # MCP preserves explicit null outcomes, error data, and opaque error extensions.
-        mcp_field = self._preserved_null_fields.get(type(self).__name__)
-        if (
-            mcp_field is not None
-            and mcp_field in self.model_fields_set
-            and getattr(self, mcp_field) is None
-            and (info.include is None or mcp_field in info.include)
-            and (info.exclude is None or mcp_field not in info.exclude)
-        ):
-            data[mcp_field] = None
+        # Preserve explicit null fields for MCP carriers and null-clearing patch updates.
+        for field_name in self._preserved_null_fields.get(type(self).__name__, ()):
+            if (
+                field_name in self.model_fields_set
+                and getattr(self, field_name) is None
+                and (info.include is None or field_name in info.include)
+                and (info.exclude is None or field_name not in info.exclude)
+            ):
+                field = type(self).model_fields[field_name]
+                key = (field.serialization_alias or field.alias or field_name) if info.by_alias else field_name
+                data[key] = None
         if type(self).__name__ == "McpError":
             for name, value in (self.model_extra or {}).items():
                 if (
@@ -86,6 +95,22 @@ class BaseModel(pydantic.BaseModel):
     @classmethod
     def _use_meta_default_on_error(cls, value: Any, handler: Any, info: ValidationInfo) -> Any:
         return use_default_on_error(value, handler, info)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _discard_defaulted_fields(
+        cls,
+        value: Any,
+        handler: ModelWrapValidatorHandler[Any],
+        info: ValidationInfo,
+    ) -> Any:
+        if not is_wire_validation(info):
+            return handler(value)
+        with track_defaulted_fields() as discarded:
+            model = handler(value)
+        if discarded:
+            model.model_fields_set.difference_update(discarded)
+        return model
 
     @model_validator(mode="before")
     @classmethod

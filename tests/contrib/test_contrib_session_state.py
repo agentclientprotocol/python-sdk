@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from acp.contrib.session_state import SessionAccumulator
+from acp.contrib.session_state import SessionAccumulator, SessionSnapshot
 from acp.schema import (
     AgentMessageChunk,
     AgentPlanUpdate,
@@ -80,6 +80,28 @@ def test_raw_snapshot_mutation_does_not_change_other_snapshots_or_state(
     assert isinstance(update, ToolCallStart | ToolCallProgress)
     assert update.raw_input == {"options": {"paths": ["input.txt"]}}
     assert update.raw_output == {"result": {"lines": ["original"]}}
+
+
+def test_subscriber_changes_do_not_leak_to_other_subscribers_or_caller(
+    raw_tool_notification: SessionNotification,
+) -> None:
+    acc = SessionAccumulator()
+    observed: list[tuple[SessionSnapshot, SessionNotification]] = []
+
+    def redact(snapshot: SessionSnapshot, event: SessionNotification) -> None:
+        snapshot.tool_calls.clear()
+        assert isinstance(event.update, ToolCallStart | ToolCallProgress)
+        assert event.update.raw_input is not None
+        event.update.raw_input["options"]["paths"].clear()
+
+    acc.subscribe(redact)
+    acc.subscribe(lambda snapshot, event: observed.append((snapshot, event)))
+    result = acc.apply(raw_tool_notification)
+
+    assert result == acc.snapshot()
+    assert observed == [(result, raw_tool_notification)]
+    assert isinstance(raw_tool_notification.update, ToolCallStart | ToolCallProgress)
+    assert raw_tool_notification.update.raw_input == {"options": {"paths": ["input.txt"]}}
 
 
 def test_session_accumulator_merges_tool_calls():

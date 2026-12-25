@@ -9,6 +9,7 @@ from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
+from ._deserialize import WIRE_VALIDATION_CONTEXT
 from .connection import Connection
 
 __all__ = [
@@ -83,19 +84,19 @@ def ensure_dict(payload: Any) -> dict[str, Any]:
 
 
 def validate_model(payload: Any, model_type: type[ModelT]) -> ModelT:
-    """Validate payload using the provided Pydantic model."""
-    return model_type.model_validate(payload)
+    """Validate an incoming wire payload using the provided Pydantic model."""
+    return model_type.model_validate(payload, context=WIRE_VALIDATION_CONTEXT)
 
 
 def validate_model_from_dict(payload: Any, model_type: type[ModelT]) -> ModelT:
-    """Validate payload, coercing non-dict values to an empty dict first."""
-    return model_type.model_validate(ensure_dict(payload))
+    """Validate an incoming wire payload, coercing non-dict values to an empty dict first."""
+    return model_type.model_validate(ensure_dict(payload), context=WIRE_VALIDATION_CONTEXT)
 
 
 def validate_optional_model(payload: Any, model_type: type[ModelT]) -> ModelT | None:
-    """Validate payload when it is a dict, otherwise return None."""
+    """Validate an incoming wire payload when it is a dict, otherwise return None."""
     if isinstance(payload, dict):
-        return model_type.model_validate(payload)
+        return model_type.model_validate(payload, context=WIRE_VALIDATION_CONTEXT)
     return None
 
 

@@ -1,6 +1,8 @@
 """Exercise v1 methods added after the original session/terminal API."""
 
 import asyncio
+import inspect
+from datetime import datetime, timezone
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
@@ -9,9 +11,11 @@ import pytest
 from acp import connect_to_agent, schema
 from acp._transport import memory_transport_pair
 from acp.agent.connection import AgentSideConnection
+from acp.client.connection import ClientSideConnection
 from acp.connection import Connection
 from acp.exceptions import RequestError
-from acp.interfaces import Agent
+from acp.interfaces import Agent, Client
+from acp.meta import AGENT_METHODS, CLIENT_METHODS
 
 REQUESTS = [
     ("delete_session", "session/delete", {"session_id": "s"}, schema.DeleteSessionResponse()),
@@ -40,7 +44,23 @@ REQUESTS = [
         schema.SetSessionTitleResponse(title="t"),
     ),
     ("auth_status", "auth/status", {}, schema.AuthStatusResponse(state="authenticated")),
+    ("quota_status", "quota/status", {}, schema.QuotaStatusResponse(pools=[])),
 ]
+
+
+def test_all_schema_methods_are_routed_and_exposed() -> None:
+    agent_routes = {
+        member.__route__.method: name for name, member in inspect.getmembers(Agent) if hasattr(member, "__route__")
+    }
+    client_routes = {
+        member.__route__.method: name for name, member in inspect.getmembers(Client) if hasattr(member, "__route__")
+    }
+    assert set(AGENT_METHODS.values()) == set(agent_routes)
+    assert set(CLIENT_METHODS.values()) == set(client_routes)
+    for name in agent_routes.values():
+        assert hasattr(ClientSideConnection, name), f"ClientSideConnection missing {name}"
+    for name in client_routes.values():
+        assert hasattr(AgentSideConnection, name), f"AgentSideConnection missing {name}"
 
 
 @pytest.mark.asyncio
@@ -157,6 +177,17 @@ async def test_delete_session_validation():
     [
         ("delete_session", {"session_id": "s"}, schema.DeleteSessionResponse()),
         ("logout", {}, schema.LogoutResponse()),
+        ("auth_status", {}, schema.AuthStatusResponse(state="authenticated")),
+        (
+            "session_options",
+            {"cwd": "/w", "additional_directories": ["/x"], "session_id": "s"},
+            schema.SessionOptionsResponse(config_options=[]),
+        ),
+        (
+            "set_session_title",
+            {"session_id": "s", "title": "t"},
+            schema.SetSessionTitleResponse(title="t"),
+        ),
     ],
 )
 async def test_stable_methods_work_without_unstable_flag(connect, agent, name, params, response):
@@ -173,7 +204,7 @@ async def test_stable_methods_work_without_unstable_flag(connect, agent, name, p
 
 
 @pytest.mark.asyncio
-async def test_auth_status_update_reaches_the_client(connect, client):
+async def test_auth_status_update_reaches_the_client_without_unstable_flag(connect, client):
     received = asyncio.Event()
     calls: list[dict[str, Any]] = []
 
@@ -182,8 +213,118 @@ async def test_auth_status_update_reaches_the_client(connect, client):
         received.set()
 
     client.auth_status_update = handler
-    agent_side, _ = connect(use_unstable_protocol=True)
+    agent_side, _ = connect()
     await agent_side.auth_status_update(state="unauthenticated", trace="test")
     await asyncio.wait_for(received.wait(), 2)
     assert calls[0]["state"] == "unauthenticated"
     assert calls[0]["trace"] == "test"
+
+
+@pytest.mark.asyncio
+async def test_quota_status_update_reaches_the_client(connect, client):
+    received = asyncio.Event()
+    calls: list[dict[str, Any]] = []
+
+    async def handler(**kwargs: Any) -> None:
+        calls.append(kwargs)
+        received.set()
+
+    client.quota_status_update = handler
+    agent_side, _ = connect(use_unstable_protocol=True)
+    pool = schema.QuotaPool(
+        pool_id="plan",
+        label="Plan usage",
+        url="https://example.com/usage",
+        state="available",
+        meters=[
+            schema.QuotaMeter(
+                meter_id="5h",
+                used_percent=42.5,
+                resets_at=datetime(2026, 12, 21, 18, 0, tzinfo=timezone.utc),
+                status="ok",
+            )
+        ],
+    )
+    await agent_side.quota_status_update(pools=[pool], trace="test")
+    await asyncio.wait_for(received.wait(), 2)
+    assert calls[0]["pools"] == [pool]
+    assert calls[0]["trace"] == "test"
+
+
+@pytest.mark.asyncio
+async def test_quota_status_requires_unstable_protocol(connect, agent):
+    async def quota_status(**kwargs: Any) -> schema.QuotaStatusResponse:
+        return schema.QuotaStatusResponse(pools=[])
+
+    agent.quota_status = quota_status
+    _, connection = connect(use_unstable_protocol=False)
+    with pytest.warns(UserWarning), pytest.raises(RequestError, check=lambda error: error.code == -32601):
+        await connection.quota_status()
+
+
+@pytest.mark.asyncio
+async def test_token_usage_and_cumulative_usage_roundtrip(server, agent, client):
+    received: list[Any] = []
+    done = asyncio.Event()
+
+    async def session_update(session_id: str, update: Any, **kwargs: Any) -> None:
+        received.append((session_id, update))
+        if len(received) == 4:
+            done.set()
+
+    client.session_update = session_update
+    events = []
+    async with (
+        AgentSideConnection(
+            agent, server.server_writer, server.server_reader, use_unstable_protocol=True, observers=[events.append]
+        ) as agent_side,
+        connect_to_agent(client, server.client_writer, server.client_reader, use_unstable_protocol=True),
+    ):
+        token_update = schema.SessionUpdateTokenUsage(
+            usage=schema.Usage(total_tokens=42),
+            model="claude-sonnet-4-6",
+        )
+        usage_with_total = schema.UsageUpdate(
+            used=100,
+            size=1000,
+            cumulative_usage=schema.CumulativeUsage(
+                total_tokens=250,
+                input_tokens=200,
+                output_tokens=50,
+                models=[schema.ModelUsage(model="claude-sonnet-4-6", usage=schema.Usage(total_tokens=250))],
+            ),
+        )
+        usage_unchanged = schema.UsageUpdate(used=120, size=1000)
+        usage_cleared = schema.UsageUpdate(used=0, size=1000, cumulative_usage=None)
+
+        await agent_side.session_update(session_id="s", update=token_update)
+        await agent_side.session_update(session_id="s", update=usage_with_total)
+        await agent_side.session_update(session_id="s", update=usage_unchanged)
+        await agent_side.session_update(session_id="s", update=usage_cleared)
+        await asyncio.wait_for(done.wait(), 2)
+
+    assert received == [
+        ("s", token_update),
+        ("s", usage_with_total),
+        ("s", usage_unchanged),
+        ("s", usage_cleared),
+    ]
+    assert "cumulative_usage" not in received[2][1].model_fields_set
+    assert "cumulative_usage" in received[3][1].model_fields_set
+    wire_updates = [event.message["params"]["update"] for event in events if event.direction == "outgoing"]
+    assert "cumulativeUsage" not in wire_updates[2]
+    assert wire_updates[3]["cumulativeUsage"] is None
+
+
+def test_quota_and_overloaded_request_error_helpers() -> None:
+    not_found_err = RequestError.session_not_found("sess-1")
+    assert not_found_err.code == -32002
+    assert not_found_err.data == {"sessionId": "sess-1"}
+
+    quota_err = RequestError.quota_exceeded({"poolId": "plan", "meterId": "5h"})
+    assert quota_err.code == -32003
+    assert quota_err.data == {"poolId": "plan", "meterId": "5h"}
+
+    overloaded_err = RequestError.overloaded({"retryAfter": 5})
+    assert overloaded_err.code == -32004
+    assert overloaded_err.data == {"retryAfter": 5}

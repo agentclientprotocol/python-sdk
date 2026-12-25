@@ -26,7 +26,14 @@ except ImportError as exc:  # pragma: no cover - exercised via import guard mess
 if TYPE_CHECKING:
     from .._transport import Transport
 
-__all__ = ["MemoryAcpCookieStore", "create_websocket_stream"]
+__all__ = ["DEFAULT_MAX_MESSAGE_BYTES", "MemoryAcpCookieStore", "create_websocket_stream"]
+
+# Default maximum incoming WebSocket message size (16 MiB). Overrides
+# ``websockets``'s 1 MiB default so large/multimodal session updates do not
+# trigger a 1009 (Message Too Big) close while keeping a finite default cap;
+# callers may override via ``create_websocket_stream(..., max_size=...)`` or
+# pass ``max_size=None`` for no limit.
+DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 
 # Case-insensitive header name a server uses to set connection-affinity cookies
 # on the WebSocket upgrade response.
@@ -43,7 +50,10 @@ class _WebSocketTransport:
     async def send(self, message: dict[str, Any]) -> None:
         if self._closed:
             raise ConnectionError("Transport closed")
-        await self._ws.send(json.dumps(message, separators=(",", ":")))
+        try:
+            await self._ws.send(json.dumps(message, separators=(",", ":")))
+        except websockets.ConnectionClosed as exc:
+            raise ConnectionError("Transport closed") from exc
 
     async def receive(self) -> dict[str, Any] | None:
         while True:
@@ -77,6 +87,7 @@ async def create_websocket_stream(
     *,
     headers: dict[str, str] | None = None,
     cookie_store: MemoryAcpCookieStore | None = None,
+    max_size: int | None = DEFAULT_MAX_MESSAGE_BYTES,
 ) -> Transport:
     """Connect a WebSocket and return a :class:`Transport`.
 
@@ -93,6 +104,10 @@ async def create_websocket_stream(
         headers: Extra headers sent during the handshake.
         cookie_store: Optional caller-owned affinity cookie store to reuse across
             reconnects. If omitted, an ephemeral per-stream store is used.
+        max_size: Maximum incoming WebSocket message size in bytes. Defaults to
+            :data:`DEFAULT_MAX_MESSAGE_BYTES` (16 MiB, overriding ``websockets``'s
+            1 MiB default so large session updates do not close with status 1009);
+            pass ``None`` to disable the limit.
 
     Returns:
         A connected :class:`Transport` usable with :func:`acp.connect_to_agent`.
@@ -102,7 +117,7 @@ async def create_websocket_stream(
     cookie_header = store.cookie_header()
     if cookie_header and not _has_header(request_headers, "Cookie"):
         request_headers["Cookie"] = cookie_header
-    connection = await ws_connect(url, additional_headers=request_headers or None)
+    connection = await ws_connect(url, additional_headers=request_headers or None, max_size=max_size)
     _capture_set_cookies(connection, store)
     return _WebSocketTransport(connection)
 

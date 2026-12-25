@@ -48,6 +48,7 @@ from acp.schema import (
     SessionUpdateSessionMessage,
     SessionUpdateSessionMessageChunk,
     SessionUpdateSubagentUpdate,
+    SessionUpdateTokenUsage,
     TerminalOutputResponse,
     TextContentBlock,
     ToolCallProgress,
@@ -132,6 +133,7 @@ class ExampleClient(Client):
         | SessionUpdateCompactionSummaryChunk
         | SessionUpdatePromptSuggestionsUpdate
         | SessionUpdateCursorUpdate
+        | SessionUpdateTokenUsage
         | SessionUpdateSubagentUpdate
         | SessionUpdateSessionMessage
         | SessionUpdateSessionMessageChunk,

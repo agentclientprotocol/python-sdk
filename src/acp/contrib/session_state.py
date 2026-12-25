@@ -172,8 +172,8 @@ class SessionAccumulator:
     def subscribe(self, callback: Callable[[SessionSnapshot, SessionNotification], None]) -> Callable[[], None]:
         """Register a callback that receives every new snapshot.
 
-        The callback is invoked immediately after :meth:`apply` finishes. The
-        function returns an ``unsubscribe`` callable.
+        Each callback receives its own copies of the snapshot and notification
+        before :meth:`apply` returns. The function returns an ``unsubscribe`` callable.
         """
 
         self._subscribers.append(callback)
@@ -256,7 +256,7 @@ class SessionAccumulator:
         notification: SessionNotification,
     ) -> None:
         for callback in list(self._subscribers):
-            callback(snapshot, notification)
+            callback(snapshot.model_copy(deep=True), notification.model_copy(deep=True))
 
     def snapshot(self) -> SessionSnapshot:
         """Return an immutable snapshot of the current state."""

@@ -25,6 +25,7 @@ from acp.http.protocol import CONNECTION_ID_HEADER, CONTENT_TYPE_SSE, SESSION_ID
 from acp.schema import (
     AgentCapabilities,
     AgentMessageChunk,
+    ForkSessionResponse,
     InitializeResponse,
     LoadSessionResponse,
     NewSessionResponse,
@@ -441,3 +442,53 @@ async def test_resume_session_supports_prompt(protocol: str, serve_asgi) -> None
         assert client.updates[-1].content.text == "hello"
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+async def test_asgi_app_supports_use_unstable_protocol(protocol: str, serve_asgi) -> None:
+    class _UnstableAgent(_LoopbackAgent):
+        async def fork_session(self, cwd: str, session_id: str, **kwargs: Any) -> ForkSessionResponse:
+            return ForkSessionResponse(session_id=f"{session_id}-fork")
+
+    agent = _UnstableAgent()
+    server = await serve_asgi(create_asgi_app(lambda conn: agent, use_unstable_protocol=True))
+    transport = (
+        create_http_stream(server.http_url) if protocol == "http" else await create_websocket_stream(server.ws_url)
+    )
+    conn = connect_to_agent(_CapturingClient(), transport, use_unstable_protocol=True)
+    try:
+        await asyncio.wait_for(conn.initialize(protocol_version=1), timeout=10)
+        new = await asyncio.wait_for(conn.new_session(cwd="/", mcp_servers=[]), timeout=10)
+        forked = await asyncio.wait_for(conn.fork_session(cwd="/", session_id=new.session_id), timeout=10)
+        assert forked.session_id == "sess-loop-fork"
+    finally:
+        await conn.close()
+        await transport.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_client_accepts_messages_over_1mib(serve_asgi) -> None:
+    payload = "x" * (1_200_000)
+
+    class _LargeUpdateAgent(_LoopbackAgent):
+        async def prompt(self, session_id: str, prompt: Any = None, **kwargs: Any) -> PromptResponse:
+            await self._conn.session_update(
+                session_id=session_id,
+                update=AgentMessageChunk(content=TextContentBlock(text=payload)),
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+    server = await serve_asgi(_make_app(_LargeUpdateAgent()))
+    transport = await create_websocket_stream(server.ws_url)
+    client = _CapturingClient()
+    conn = connect_to_agent(client, transport)
+    try:
+        await asyncio.wait_for(conn.initialize(protocol_version=1), timeout=10)
+        new = await asyncio.wait_for(conn.new_session(cwd="/", mcp_servers=[]), timeout=10)
+        result = await asyncio.wait_for(conn.prompt(session_id=new.session_id, prompt=[]), timeout=10)
+        assert result.stop_reason == "end_turn"
+        assert client.updates and len(client.updates[0].content.text) == len(payload)
+    finally:
+        await conn.close()
+        await transport.close()

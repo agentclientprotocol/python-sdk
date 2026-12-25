@@ -6,8 +6,8 @@ Releases track pinned upstream ACP schema tags (`schema/VERSION` for v1 and `sch
 
 1. Refresh generated bindings when advancing the upstream schema:
    ```bash
-   ACP_SCHEMA_VERSION=schema-v1.35.0 make gen-all
-   ACP_SCHEMA_VERSION=schema-v2.0.0-beta.4 make gen-v2
+   ACP_SCHEMA_VERSION=schema-v1.39.1 make gen-all
+   ACP_SCHEMA_VERSION=schema-v2.0.0-beta.9 make gen-v2
    ```
 2. Bump the version in `pyproject.toml` (PEP 440, e.g. `1.0.0rc3` or `1.0.0`) and refresh `uv.lock` when dependencies change.
 3. Run the verification gates:
@@ -18,6 +18,6 @@ Releases track pinned upstream ACP schema tags (`schema/VERSION` for v1 and `sch
 
 ## Publishing
 
-Create and publish a GitHub Release on `main` whose tag matches the package version (for example `1.0.0`). `.github/workflows/on-release-main.yml` syncs the version, builds and publishes to PyPI, and deploys the MkDocs site to GitHub Pages.
+Create and publish a GitHub Release on `main` whose tag matches the package version (for example `1.0.0`). `.github/workflows/on-release-main.yml` syncs the version, builds and publishes to PyPI. When it succeeds, `.github/workflows/pages.yml` (**Publish release docs**) builds the MkDocs site from the release commit and deploys it to GitHub Pages.
 
 To republish documentation for an existing tag, trigger **Actions → Publish release docs → Run workflow** on `main` with the target `release-tag`.
