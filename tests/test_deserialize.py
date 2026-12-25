@@ -1,11 +1,17 @@
 """Public v1/v2 schema contracts for explicit wire validation vs. local validation."""
 
+import asyncio
+from typing import Any
+from unittest.mock import AsyncMock
+
 import pytest
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import Field, TypeAdapter, ValidationError
 
 import acp
 from acp import WIRE_VALIDATION_CONTEXT
+from acp._transport import memory_transport_pair
+from acp.agent.connection import AgentSideConnection
 from acp.experimental import v2
 from acp.schema import (
     AvailableCommandInput,
@@ -13,8 +19,10 @@ from acp.schema import (
     HttpHeader,
     HttpMcpServer,
     InitializeRequest,
+    LoadSessionRequest,
     McpResultResponse,
     McpServerHttp,
+    McpServerStdio,
     MessageMcpResponse,
     NewSessionRequest,
     QuotaMeter,
@@ -22,6 +30,7 @@ from acp.schema import (
     QuotaStatusResponse,
     QuotaStatusUpdateNotification,
     SessionNotification,
+    SseMcpServer,
     TextContentBlock,
     ToolCallLocation,
     ToolCallProgress,
@@ -92,6 +101,67 @@ def test_tool_call_update_rejects_incompatible_local_location_model() -> None:
             {"toolCallId": "t", "locations": [ToolCallLocation(path="/p"), TextContentBlock(text="x")]},
             context=WIRE_VALIDATION_CONTEXT,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "handler", "model", "params"),
+    [
+        ("session/new", "new_session", NewSessionRequest, {"cwd": "/w"}),
+        ("session/load", "load_session", LoadSessionRequest, {"cwd": "/w", "sessionId": "A"}),
+    ],
+)
+async def test_required_mcp_servers_default_on_null_only_on_wire(agent, method, handler, model, params) -> None:
+    client, server = memory_transport_pair()
+    record = AsyncMock(wraps=getattr(agent, handler))
+    setattr(agent, handler, record)
+
+    async def request(name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        await client.send({"jsonrpc": "2.0", "id": 1, "method": name, "params": payload})
+        reply = await asyncio.wait_for(client.receive(), timeout=2)
+        assert reply is not None
+        return reply
+
+    null_params = {**params, "mcpServers": None}
+    with pytest.raises(ValidationError):
+        model(**null_params)
+    with pytest.raises(ValidationError):
+        model.model_validate(null_params)
+
+    async with AgentSideConnection(agent, server):
+        assert (await request("initialize", {"protocolVersion": 1}))["result"]["protocolVersion"] == 1
+        assert "result" in await request(method, {**params, "mcpServers": []})
+        assert "result" in await request(method, null_params)
+        assert (await request(method, params))["error"]["code"] == -32602
+        assert (await request(method, {**params, "mcpServers": [{}]}))["error"]["code"] == -32602
+    assert [call.kwargs["mcp_servers"] for call in record.await_args_list] == [[], []]
+
+
+@pytest.mark.parametrize(
+    ("model", "field", "server"),
+    [
+        (McpServerStdio, "args", {"name": "tool", "command": "echo", "env": []}),
+        (McpServerStdio, "env", {"name": "tool", "command": "echo", "args": []}),
+        (HttpMcpServer, "headers", {"type": "http", "name": "tool", "url": "http://localhost/"}),
+        (SseMcpServer, "headers", {"type": "sse", "name": "tool", "url": "http://localhost/"}),
+    ],
+)
+def test_required_mcp_server_arrays_default_on_null_only_on_wire(model, field, server) -> None:
+    null_server = {**server, field: None}
+    with pytest.raises(ValidationError):
+        model(**null_server)
+    with pytest.raises(ValidationError):
+        model.model_validate(null_server)
+
+    def parse(entry: dict[str, Any]) -> NewSessionRequest:
+        return NewSessionRequest.model_validate({"cwd": "/w", "mcpServers": [entry]}, context=WIRE_VALIDATION_CONTEXT)
+
+    empty_server = {**server, field: []}
+    assert parse(null_server).mcp_servers == parse(empty_server).mcp_servers == [model(**empty_server)]
+    with pytest.raises(ValidationError):
+        parse(server)
+    with pytest.raises(ValidationError):
+        parse({**server, field: [{}]})
 
 
 def test_new_session_request_rejects_untagged_mcp_server_instance() -> None:
