@@ -13,10 +13,14 @@ from acp import (
     AuthenticateResponse,
     Client,
     CreateTerminalResponse,
+    DeclineElicitationResponse,
+    ElicitationFormRequestMode,
     ElicitationFormSessionMode,
+    ElicitationMode,
     ElicitationSchema,
     ElicitationStringPropertySchema,
     ElicitationUrlRequestMode,
+    ElicitationUrlSessionMode,
     InitializeResponse,
     LoadSessionResponse,
     NewSessionResponse,
@@ -27,8 +31,10 @@ from acp import (
     SetSessionConfigOptionResponse,
     SetSessionModeResponse,
     WriteTextFileResponse,
+    connect_to_agent,
     spawn_agent_process,
 )
+from acp._transport import memory_transport_pair
 from acp.connection import Connection
 from acp.core import AgentSideConnection, ClientSideConnection
 from acp.exceptions import RequestError
@@ -393,6 +399,57 @@ async def test_on_connect_create_terminal_handle(server):
 
     await client_conn.close()
     await agent_conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "scope", "expected_mode"),
+    [
+        ("form", "session", ElicitationFormSessionMode),
+        ("form", "request", ElicitationFormRequestMode),
+        ("url", "session", ElicitationUrlSessionMode),
+        ("url", "request", ElicitationUrlRequestMode),
+    ],
+)
+async def test_elicitation_meta_cannot_override_validated_arguments(kind, scope, expected_mode) -> None:
+    calls = []
+
+    class DecliningClient(Client):
+        async def create_elicitation(
+            self, message: str, mode: ElicitationMode, **kwargs: Any
+        ) -> DeclineElicitationResponse:
+            calls.append((message, mode, kwargs))
+            return DeclineElicitationResponse()
+
+    fixture = Path(__file__).parent / "golden" / "create_elicitation_request_titled_multiselect.json"
+    params = json.loads(fixture.read_text(encoding="utf-8"))
+    if scope == "request":
+        del params["sessionId"]
+        params["requestId"] = 42
+    if kind == "url":
+        del params["requestedSchema"]
+        params.update(mode="url", elicitationId="elicitation-1", url="https://example.com/login")
+    params["_meta"] = {"message": "metadata", "mode": "compact", "trace": "abc"}
+
+    transport, peer = memory_transport_pair()
+    async with connect_to_agent(DecliningClient(), transport, use_unstable_protocol=True):
+        await peer.send({"jsonrpc": "2.0", "id": 1, "method": "elicitation/create", "params": params})
+        response = await asyncio.wait_for(peer.receive(), timeout=1)
+
+    [(message, mode, kwargs)] = calls
+    assert message == "Pick areas"
+    assert isinstance(mode, expected_mode)
+    if scope == "session":
+        assert mode.session_id == "session-1"
+    else:
+        assert mode.request_id == 42
+    if kind == "form":
+        assert mode.requested_schema.model_dump(by_alias=True, exclude_none=True) == params["requestedSchema"]
+    else:
+        assert mode.elicitation_id == "elicitation-1"
+        assert str(mode.url) == "https://example.com/login"
+    assert kwargs["trace"] == "abc"
+    assert response == {"jsonrpc": "2.0", "id": 1, "result": {"action": "decline"}}
 
 
 @pytest.mark.asyncio

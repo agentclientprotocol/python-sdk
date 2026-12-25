@@ -61,9 +61,9 @@ def _mode_from_create_elicitation_request(
 def elicitation_to_kwargs(request: BaseModel) -> dict[str, Any]:
     # The validator has already resolved the wire union, including custom modes.
     request = cast(CreateElicitationRequest, request)
-    kwargs = {"message": request.message, "mode": _mode_from_create_elicitation_request(request)}
-    if request.field_meta:
-        kwargs.update(request.field_meta)
+    kwargs = dict(request.field_meta or {})
+    kwargs["message"] = request.message
+    kwargs["mode"] = _mode_from_create_elicitation_request(request)
     return kwargs
 
 

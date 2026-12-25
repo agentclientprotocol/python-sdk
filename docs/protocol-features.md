@@ -12,6 +12,8 @@ await run_agent(MyAgent(), use_unstable_protocol=True)
 
 Check the peer's advertised capabilities from `initialize` before calling optional or unstable methods. Unimplemented request handlers return JSON-RPC method-not-found (`-32601`).
 
+For `elicitation/create`, `Client.create_elicitation` receives the validated `message` and typed `mode` even when `_meta` contains keys with those names. Other metadata entries pass through as keyword arguments.
+
 ## Session notices
 
 When a client advertises `ClientCapabilities(session=ClientSessionCapabilities(notices=NoticeCapabilities()))`, agents can send live advisory notices outside session history:
