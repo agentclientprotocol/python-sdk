@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from acp import connect_to_agent, schema
-from acp._transport import memory_transport_pair
+from acp._transport import Transport, memory_transport_pair
 from acp.agent.connection import AgentSideConnection
 from acp.client.connection import ClientSideConnection
 from acp.connection import Connection
@@ -137,6 +137,81 @@ async def test_delete_session_empty_and_legacy_response(connect, agent):
         result = await connection.deleteSession(schema.DeleteSessionRequest(session_id="s"))
     assert result == schema.DeleteSessionResponse()
     agent.delete_session.assert_awaited_once_with(session_id="s")
+
+
+async def _initialize_v1(peer: Transport) -> None:
+    await peer.send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}})
+    response = await asyncio.wait_for(peer.receive(), timeout=2)
+    assert response is not None
+    assert response["id"] == 0
+    assert response["result"]["protocolVersion"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "method", "unstable", "result"),
+    [
+        ("list_sessions", "session/list", False, schema.ListSessionsResponse(sessions=[])),
+        ("auth_status", "auth/status", False, schema.AuthStatusResponse(state="authenticated")),
+        ("logout", "logout", False, schema.LogoutResponse()),
+        ("quota_status", "quota/status", True, schema.QuotaStatusResponse(pools=[])),
+        ("list_providers", "providers/list", True, schema.ListProvidersResponse(providers=[])),
+    ],
+)
+async def test_empty_request_params(agent, name, method, unstable, result):
+    calls = []
+
+    async def handle(**kwargs):
+        calls.append(kwargs)
+        return result
+
+    setattr(agent, name, handle)
+    peer, transport = memory_transport_pair()
+    async with AgentSideConnection(agent, transport, use_unstable_protocol=unstable):
+        await _initialize_v1(peer)
+        for request_id, fields in enumerate([{}, {"params": None}, {"params": {}}], start=1):
+            await peer.send({"jsonrpc": "2.0", "id": request_id, "method": method, **fields})
+            assert await asyncio.wait_for(peer.receive(), timeout=2) == {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": result.model_dump(by_alias=True, exclude_none=True),
+            }
+            assert len(calls) == request_id
+            assert calls[-1] == calls[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "method", "fields", "code"),
+    [
+        ("list_sessions", "session/list", {"params": []}, -32602),
+        ("list_sessions", "session/list", {"params": False}, -32602),
+        ("new_session", "session/new", {}, -32602),
+        ("new_session", "session/new", {"params": None}, -32602),
+        ("new_session", "session/new", {"params": {}}, -32602),
+        pytest.param(
+            "quota_status",
+            "quota/status",
+            {},
+            -32601,
+            marks=pytest.mark.filterwarnings(
+                "ignore:The method quota/status is part of the unstable protocol:UserWarning"
+            ),
+        ),
+    ],
+)
+async def test_rejected_request_params(agent, name, method, fields, code):
+    handler = AsyncMock()
+    setattr(agent, name, handler)
+    peer, transport = memory_transport_pair()
+    async with AgentSideConnection(agent, transport):
+        await _initialize_v1(peer)
+        await peer.send({"jsonrpc": "2.0", "id": 1, "method": method, **fields})
+        response = await asyncio.wait_for(peer.receive(), timeout=2)
+        assert response is not None
+        assert response["id"] == 1
+        assert response["error"]["code"] == code
+        handler.assert_not_called()
 
 
 async def _unexpected_request(method, params, is_notification):
