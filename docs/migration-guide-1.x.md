@@ -65,6 +65,7 @@ See [Stateless MCP-over-ACP](protocol-features.md#stateless-mcp-over-acp) for th
 
 - Passing an invalid local Pydantic model instance inside a list field now raises `ValidationError` instead of being silently dropped.
 - A malformed entry in `session/new`'s `mcpServers` list now raises `ValidationError` instead of being skipped.
+- On incoming v1 `session/new` and `session/load` requests, agents treat explicit `null` as `[]` for `mcpServers`, stdio `args` and `env`, and HTTP and SSE `headers`. These fields remain required. Local constructors and `model_validate` without `WIRE_VALIDATION_CONTEXT` still reject `None`.
 
 ## Verify after upgrading
 

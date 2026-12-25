@@ -156,27 +156,27 @@ def _build_validators_config(
         if not isinstance(definition, dict):
             continue
         default_fields, skip_fields = _deserialize_field_specs(definition)
+        null_fields: list[str] = []
+        required_null_fields: list[str] = []
+        for name, field in definition.get("properties", {}).items():
+            if not field.get("x-deserialize-default-on-null"):
+                continue
+            if field.get("default") == []:
+                null_fields.append(to_snake(name))
+            elif field.get("type") == "array" and name in definition.get("required", []):
+                required_null_fields.append(to_snake(name))
         generated_name = model_names.get(f"#/$defs/{class_name}", class_name)
         definitions = validators.setdefault(generated_name, [])
         definitions.extend(
-            ValidatorDefinition(fields=sorted(fields), function=function, mode=ValidatorMode.WRAP)
-            for fields, function in (
-                (skip_fields, "acp._deserialize.skip_invalid_items"),
-                (default_fields, "acp._deserialize.use_default_on_error"),
+            ValidatorDefinition(fields=sorted(fields), function=function, mode=mode)
+            for fields, function, mode in (
+                (skip_fields, "acp._deserialize.skip_invalid_items", ValidatorMode.WRAP),
+                (default_fields, "acp._deserialize.use_default_on_error", ValidatorMode.WRAP),
+                (null_fields, "acp._deserialize.empty_list_on_null", ValidatorMode.BEFORE),
+                (required_null_fields, "acp._deserialize.empty_list_on_wire_null", ValidatorMode.BEFORE),
             )
             if fields
         )
-        null_fields = sorted(
-            to_snake(name)
-            for name, field in definition.get("properties", {}).items()
-            if field.get("x-deserialize-default-on-null") and field.get("default") == []
-        )
-        if null_fields:
-            definitions.append(
-                ValidatorDefinition(
-                    fields=null_fields, function="acp._deserialize.empty_list_on_null", mode=ValidatorMode.BEFORE
-                )
-            )
     for class_name, definitions in extra_validators.items():
         validators.setdefault(class_name, []).extend(definitions)
     return {

@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from acp._deserialize import coerce_protocol_version, skip_invalid_items, use_default_on_error
+from acp._deserialize import coerce_protocol_version, empty_list_on_wire_null, skip_invalid_items, use_default_on_error
 from acp._schema_base import BaseModel, ElicitationContent
 from pydantic import (
     AnyUrl,
@@ -2293,6 +2293,11 @@ class McpServerHttp(BaseModel):
     See protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/v1/draft/extensibility)
     """
 
+    @field_validator("headers", mode="before")
+    @classmethod
+    def empty_list_on_wire_null_validator(cls, v: Any, info: ValidationInfo) -> Any:
+        return empty_list_on_wire_null(v, info)
+
 
 class McpServerSse(BaseModel):
     name: str
@@ -2315,6 +2320,11 @@ class McpServerSse(BaseModel):
 
     See protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/v1/draft/extensibility)
     """
+
+    @field_validator("headers", mode="before")
+    @classmethod
+    def empty_list_on_wire_null_validator(cls, v: Any, info: ValidationInfo) -> Any:
+        return empty_list_on_wire_null(v, info)
 
 
 class McpServerAcp(BaseModel):
@@ -2364,6 +2374,11 @@ class McpServerStdio(BaseModel):
 
     See protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/v1/draft/extensibility)
     """
+
+    @field_validator("args", "env", mode="before")
+    @classmethod
+    def empty_list_on_wire_null_validator(cls, v: Any, info: ValidationInfo) -> Any:
+        return empty_list_on_wire_null(v, info)
 
 
 class InitialSessionConfigOption1(BaseModel):
@@ -5330,6 +5345,11 @@ class LoadSessionRequest(BaseModel):
     See protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/v1/draft/extensibility)
     """
 
+    @field_validator("mcp_servers", mode="before")
+    @classmethod
+    def empty_list_on_wire_null_validator(cls, v: Any, info: ValidationInfo) -> Any:
+        return empty_list_on_wire_null(v, info)
+
 
 class ForkSessionRequest(BaseModel):
     session_id: Annotated[str, Field(alias="sessionId")]
@@ -6262,6 +6282,11 @@ class NewSessionRequest(BaseModel):
 
     See protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/v1/draft/extensibility)
     """
+
+    @field_validator("mcp_servers", mode="before")
+    @classmethod
+    def empty_list_on_wire_null_validator(cls, v: Any, info: ValidationInfo) -> Any:
+        return empty_list_on_wire_null(v, info)
 
 
 class ClientResponseMessage(BaseModel):
