@@ -29,7 +29,8 @@ from acp import (
     WriteTextFileResponse,
     spawn_agent_process,
 )
-from acp.connection import Connection
+from acp._transport import memory_transport_pair
+from acp.connection import Connection, StreamEvent
 from acp.core import AgentSideConnection, ClientSideConnection
 from acp.exceptions import RequestError
 from acp.schema import (
@@ -52,7 +53,9 @@ from acp.schema import (
     ResourceContentBlock,
     ResumeSessionResponse,
     SessionUpdateNotice,
+    SessionUpdateSubagentUpdate,
     SseMcpServer,
+    SubagentCapabilities,
     TextContentBlock,
     ToolCallLocation,
     ToolCallProgress,
@@ -163,6 +166,40 @@ async def test_session_update_serializes_nested_metadata_and_discriminators(serv
         expected["_meta"] = outer_meta
         expected["content"]["_meta"] = inner_meta
     assert frame == {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": expected}}
+
+
+@pytest.mark.asyncio
+async def test_subagent_title_patch_reaches_client(agent, client) -> None:
+    client_transport, agent_transport = memory_transport_pair()
+    wire: list[StreamEvent] = []
+    async with (
+        AgentSideConnection(agent, agent_transport) as server,
+        ClientSideConnection(client, client_transport, observers=[wire.append]) as connection,
+    ):
+        await connection.initialize(
+            protocol_version=1, client_capabilities=ClientCapabilities(subagents=SubagentCapabilities())
+        )
+        patches: list[dict[str, Any]] = [{"title": "old"}, {}, {"title": None}]
+        for fields in patches:
+            await server.session_update("parent", SessionUpdateSubagentUpdate(session_id="child", **fields))
+        await connection.prompt(session_id="parent", prompt=[])
+
+    params = [event.message["params"] for event in wire if event.message.get("method") == "session/update"]
+    child = {"sessionUpdate": "subagent_update", "sessionId": "child"}
+    assert params == [{"sessionId": "parent", "update": {**child, **fields}} for fields in patches]
+
+    title = None
+    titles = []
+    for notification, fields in zip(client.notifications, patches, strict=True):
+        assert notification.session_id == "parent"
+        update = notification.update
+        assert isinstance(update, SessionUpdateSubagentUpdate)
+        assert update.session_id == "child"
+        assert ("title" in update.model_fields_set) == ("title" in fields)
+        if "title" in update.model_fields_set:
+            title = update.title
+        titles.append(title)
+    assert titles == ["old", "old", None]
 
 
 @pytest.mark.asyncio

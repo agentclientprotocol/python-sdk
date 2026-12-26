@@ -23,13 +23,32 @@ ElicitationContent = dict[str, str | int | float | bool | list[str]]
 class BaseModel(pydantic.BaseModel):
     """Runtime behavior shared by generated ACP schema models."""
 
-    _preserved_null_fields: ClassVar[dict[str, tuple[str, ...]]] = {
+    _shared_preserved_null_fields: ClassVar[dict[str, tuple[str, ...]]] = {
         "McpResultResponse": ("result",),
         "McpError": ("data",),
         "SessionInfoUpdate": ("title", "updated_at"),
         "SessionInfoUpdateBase": ("title", "updated_at"),
         "UsageUpdate": ("cumulative_usage",),
         "UsageUpdateBase": ("cumulative_usage",),
+    }
+    _preserved_null_fields: ClassVar[dict[str, tuple[str, ...]]] = {
+        **_shared_preserved_null_fields,
+        **dict.fromkeys(
+            ("SubagentUpdate", "SessionUpdateSubagentUpdate"),
+            ("title", "description", "capabilities", "state", "cwd", "additional_directories", "field_meta"),
+        ),
+        **dict.fromkeys(
+            ("SessionMessage", "SessionUpdateSessionMessage"),
+            (
+                "sender_session_id",
+                "recipient_session_id",
+                "sender_message_id",
+                "recipient_message_id",
+                "content",
+                "field_meta",
+            ),
+        ),
+        **dict.fromkeys(("CompactionUpdate", "SessionUpdateCompactionUpdate"), ("summary", "error", "field_meta")),
     }
 
     _reserved_tags: ClassVar[dict[str, tuple[str, frozenset[str]]]] = {
