@@ -314,7 +314,7 @@ class _HttpTransport:
     async def send(self, message: dict[str, Any]) -> None:
         if self._closed:
             raise ConnectionError("Transport closed")
-        session_id = session_id_from_params(message.get("params"))
+        stream = self.connection_stream
         if is_response_message(message):
             key = message_id_key(message["id"])
             if key == self._initialize_id and not self.initialize_response.done():
@@ -324,20 +324,14 @@ class _HttpTransport:
             if route is not None:
                 await self._send_session_reply(message, route)
                 return
-            self._route_response(message, key)
-            await self.connection_stream.push(message)
-            return
-        # Replay and load/resume responses share the connection stream, including on
-        # reload. This preserves replay order and never waits for a session GET.
-        if session_id in self._pending_loads.values():
-            session_id = None
-        if session_id is not None:
-            self._unconfirmed_get_sessions.discard(session_id)
-        stream = (
-            self.session_streams.get(session_id, self.connection_stream)
-            if session_id is not None
-            else self.connection_stream
-        )
+            self._track_session(message, key)
+        else:
+            session_id = session_id_from_params(message.get("params"))
+            # Replay and load/resume responses share the connection stream, including on
+            # reload. This preserves replay order and never waits for a session GET.
+            if session_id is not None and session_id not in self._pending_loads.values():
+                self._unconfirmed_get_sessions.discard(session_id)
+                stream = self.session_streams.get(session_id, self.connection_stream)
         await stream.push(message)
 
     async def _send_session_reply(self, message: dict[str, Any], route: _SessionRoute) -> None:
@@ -356,7 +350,7 @@ class _HttpTransport:
         finally:
             stream._complete()
 
-    def _route_response(self, message: dict[str, Any], key: str) -> None:
+    def _track_session(self, message: dict[str, Any], key: str) -> None:
         loaded = self._pending_loads.pop(key, None)
         if loaded is not None:
             if "result" in message:

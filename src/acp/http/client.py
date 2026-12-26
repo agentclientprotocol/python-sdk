@@ -182,29 +182,22 @@ class _HttpStreamTransport:
             # Keep session/load deferred so connection-stream replay finishes first.
             if not closing and not is_response_message(message) and method != LOAD_SESSION_METHOD:
                 self._open_stream(session_id=session_id)
+        close_key = None
         if closing and session_id is not None and session_id in self._session_streams:
-            response = await self._post_close(message, headers, session_id)
-        else:
+            close_key = message_id_key(message["id"])
+            self._pending_closes[close_key] = session_id, self._session_streams[session_id]
+            headers[_DRAIN_HEADER] = "1"
+        response = None
+        try:
             response = await self._client.post(self._url, json=message, headers=headers)
+        finally:
+            if close_key is not None and (response is None or response.status_code != 202):
+                self._pending_closes.pop(close_key, None)
         if response.status_code not in (200, 202):
             raise AcpHttpStatusError(response.status_code, f"POST {method} failed")
         # Some servers may answer initialize-like 200 bodies; for 200 with a body enqueue it.
         if response.status_code == 200 and response.content:
             self._handle_incoming(response.json())
-
-    async def _post_close(self, message: dict[str, Any], headers: dict[str, str], session_id: str) -> httpx2.Response:
-        key = message_id_key(message["id"])
-        reader = self._session_streams[session_id]
-        self._pending_closes[key] = session_id, reader
-        headers[_DRAIN_HEADER] = "1"
-        try:
-            response = await self._client.post(self._url, json=message, headers=headers)
-        except BaseException:
-            self._pending_closes.pop(key, None)
-            raise
-        if response.status_code != 202:
-            self._pending_closes.pop(key, None)
-        return response
 
     def _open_stream(self, *, session_id: str | None) -> None:
         if self._closed:

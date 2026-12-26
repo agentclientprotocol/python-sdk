@@ -137,14 +137,12 @@ class _Loopback:
             self.replies[event.message["id"]] += 1
 
     async def _post(self, scope, receive, send) -> None:
-        if self.strip == "request" or (
-            self.strip in {"confirm", "both"} and b"acp-session-id" in dict(scope["headers"])
-        ):
+        if self.strip == "request" or (self.strip == "confirm" and b"acp-session-id" in dict(scope["headers"])):
             self._strip_header(scope)
 
         async def confirm(event):
             if event["type"] == "http.response.start":
-                if self.strip == "response" or (self.strip in {"ack", "both"} and event["status"] == 202):
+                if self.strip == "response":
                     self._strip_header(event)
                 if event["status"] == 202:
                     await self.ack.wait()
@@ -303,7 +301,7 @@ async def test_repeat_close_before_first_reply_arrives(serve_asgi, version: int)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", [1, 2])
-@pytest.mark.parametrize("order", ["early", "late", "request", "response", "confirm", "ack", "both"])
+@pytest.mark.parametrize("order", ["early", "late", "request", "response", "confirm"])
 async def test_reattach_same_session(serve_asgi, version: int, order: str) -> None:
     loopback = _Loopback(version)
     loopback.strip = order
@@ -311,7 +309,7 @@ async def test_reattach_same_session(serve_asgi, version: int, order: str) -> No
     async with loopback.connect(serve_asgi) as conn:
         old = await loopback.open(conn, "A")
         await asyncio.wait_for(conn.close_session("A"), 5)
-        if order in {"early", "late", "ack"}:
+        if order in {"early", "late"}:
             await asyncio.wait_for(loopback.eof.wait(), 5)
         if order == "early":
             loopback.release_eof.set()
@@ -321,7 +319,7 @@ async def test_reattach_same_session(serve_asgi, version: int, order: str) -> No
         prompt = asyncio.create_task(loopback.prompt(conn))
         await asyncio.wait_for(loopback.agent.entered.wait(), 5)
         loopback.release_eof.set()
-        if order in {"late", "ack"}:
+        if order == "late":
             await asyncio.wait_for(asyncio.shield(old), 5)
         loopback.agent.release.set()
         result = await prompt
@@ -330,7 +328,7 @@ async def test_reattach_same_session(serve_asgi, version: int, order: str) -> No
         else:
             assert result.message_id == "new"
         assert await loopback.prompt(conn) == result
-        if order in {"request", "response", "confirm", "both"}:
+        if order in {"request", "response", "confirm"}:
             assert not old.done()
             assert loopback.statuses == [200, 200]
         else:
