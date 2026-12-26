@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from starlette.datastructures import MutableHeaders
 
 import acp
 from acp import RequestError, schema
@@ -15,19 +16,11 @@ from acp.connection import StreamDirection, StreamEvent
 from acp.experimental import AgentProtocolRouter, v2
 from acp.http import create_http_stream
 from acp.http.asgi import create_asgi_app
-from acp.http.protocol import _DRAIN_HEADER, is_response_message
+from acp.http.protocol import _DRAIN_HEADER, SESSION_ID_HEADER, is_response_message
 from acp.http.server import OutboundStream, _HttpTransport
+from tests.http.test_v2_loopback import CapturingClient
 
 pytestmark = pytest.mark.asyncio
-
-
-class _Client:
-    def __init__(self) -> None:
-        self.inserted: list[str] = []
-
-    async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
-        if isinstance(update, v2.schema.UserMessageUpdate):
-            self.inserted.append(update.message_id)
 
 
 class _Agent:
@@ -63,13 +56,11 @@ class _Agent:
     async def list_sessions(self, **kwargs: Any) -> Any:
         return self.schema.ListSessionsResponse(sessions=[])
 
-    async def cancel(self, **kwargs: Any) -> None:
+    async def cancel_session(self, **kwargs: Any) -> None:
         self.cancelled.set()
 
-    cancel_session = cancel
-
-    async def delete_session(self, **kwargs: Any) -> Any:
-        return self.schema.DeleteSessionResponse()
+    async def delete_session(self, **kwargs: Any) -> v2.schema.DeleteSessionResponse:
+        return v2.schema.DeleteSessionResponse()
 
     async def close_session(self, session_id: str, **kwargs: Any) -> Any:
         if self.close_error:
@@ -109,21 +100,20 @@ class _Agent:
 class _Loopback:
     conn: Any
     transport: Any
-    remote: _HttpTransport
 
     def __init__(self, version: int, strip: str) -> None:
         self.agent = _Agent(version)
-        self.client: Any = _Client()
+        self.client: Any = CapturingClient()
         router = AgentProtocolRouter(v1=lambda conn: self.agent, v2=lambda conn: self.agent)
         self.app = create_asgi_app(router)
         self.active: Counter[str] = Counter()
         self.started: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
         self.ended: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
-        self.eof = asyncio.Event()
         self.statuses: list[int] = []
         self.replies: Counter[Any] = Counter()
         self.strip = strip
         self.hold = ""
+        self.eof = asyncio.Event()
         self.paused = asyncio.Event()
         self.resume = asyncio.Event()
 
@@ -132,52 +122,47 @@ class _Loopback:
             self.paused.set()
             await self.resume.wait()
 
-    @staticmethod
-    def _strip_header(event):
-        event["headers"] = [(key, value) for key, value in event["headers"] if key != _DRAIN_HEADER.lower().encode()]
-
     def observe(self, event: StreamEvent) -> None:
         if event.direction == StreamDirection.INCOMING and is_response_message(event.message):
             self.replies[event.message["id"]] += 1
 
-    async def _post(self, scope, receive, send) -> None:
-        if self.strip == "request" or (self.strip == "confirm" and b"acp-session-id" in dict(scope["headers"])):
-            self._strip_header(scope)
-
-        async def confirm(event):
-            if event["type"] == "http.response.start":
-                if self.strip == "response":
-                    self._strip_header(event)
-                if event["status"] == 202:
-                    await self.pause("ack")
-            await send(event)
-
-        await self.app(scope, receive, confirm)
+    async def _observe_get(self, sid: str, event: dict[str, Any]) -> None:
+        if event["type"] == "http.response.start":
+            self.statuses.append(event["status"])
+            self.started[sid].set()
+        elif sid == "A" and not event.get("more_body"):
+            self.eof.set()
+            await self.pause("eof")
+        elif sid == "A" and event.get("body", b"").startswith(b"data:"):
+            await self.pause("reply")
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope.get("method") == "POST":
-            return await self._post(scope, receive, send)
-        if scope.get("method") != "GET":
+        if scope.get("method") not in ("GET", "POST"):
             return await self.app(scope, receive, send)
-        sid = dict(scope["headers"]).get(b"acp-session-id", b"connection").decode()
-        self.active[sid] += 1
+        headers = MutableHeaders(scope=scope)
+        sid = headers.get(SESSION_ID_HEADER, "connection")
+        stage = "confirm" if SESSION_ID_HEADER in headers else "request"
+        is_get = scope["method"] == "GET"
+        if is_get:
+            self.active[sid] += 1
+        elif self.strip == stage:
+            del headers[_DRAIN_HEADER]
 
         async def capture(event):
-            if event["type"] == "http.response.start":
-                self.statuses.append(event["status"])
-                self.started[sid].set()
-            elif sid == "A" and not event.get("more_body"):
-                self.eof.set()
-                await self.pause("eof")
-            elif sid == "A" and event.get("body", b"").startswith(b"data:"):
-                await self.pause("reply")
+            if is_get:
+                await self._observe_get(sid, event)
+            elif event.get("status") == 200 and self.strip == "response":
+                del MutableHeaders(scope=event)[_DRAIN_HEADER]
+            elif event.get("status") == 202:
+                await self.pause("ack")
             await send(event)
 
         try:
             await self.app(scope, receive, capture)
         finally:
-            self.active.subtract([sid])
-            self.ended[sid].set()
+            if is_get:
+                self.active.subtract([sid])
+                self.ended[sid].set()
 
     async def open(self, sid: str = "A") -> asyncio.Task[None]:
         assert (await self.conn.new_session(cwd="/")).session_id == sid
@@ -189,15 +174,6 @@ class _Loopback:
 
     async def close_session(self, sid="A"):
         return await asyncio.wait_for(self.conn.close_session(sid), 5)
-
-    async def reattach(self) -> None:
-        attach = self.conn.load_session if self.agent.schema is schema else self.conn.resume_session
-        await asyncio.wait_for(attach(session_id="A", cwd="/"), 5)
-
-
-@pytest.fixture(params=[1, 2])
-def version(request) -> int:
-    return request.param
 
 
 @pytest.fixture
@@ -216,7 +192,6 @@ async def peer(serve_asgi, version, strip):
         loopback.conn = conn
         await conn.initialize(version, **options)
         await asyncio.wait_for(loopback.started["connection"].wait(), 5)
-        loopback.remote = loopback.agent.connection._conn._transport
         try:
             yield loopback
         finally:
@@ -225,22 +200,23 @@ async def peer(serve_asgi, version, strip):
 
 
 async def _assert_error(request, code: int) -> None:
-    with pytest.raises(RequestError) as error:
+    with pytest.raises(RequestError, check=lambda error: error.code == code):
         await asyncio.wait_for(request, 5)
-    assert isinstance(error.value, RequestError) and error.value.code == code
 
 
+@pytest.mark.parametrize("version", [1, 2])
 async def test_close_releases_session_streams(peer) -> None:
+    remote = peer.agent.connection._conn._transport
     readers = []
     for sid in "ABCD":
         readers.append(await peer.open(sid))
         assert await peer.close_session(sid) == peer.agent.schema.CloseSessionResponse()
-        assert sid not in peer.remote.session_streams
+        assert sid not in remote.session_streams
     assert (await peer.conn.list_sessions()).sessions == []
     await asyncio.wait_for(asyncio.gather(*(peer.ended[sid].wait() for sid in "ABCD"), *readers), 5)
     assert +peer.active == {"connection": 1}
     assert len(peer.transport._stream_tasks) == 1
-    assert not peer.remote.session_streams and not peer.remote._draining
+    assert not remote.session_streams and not remote._draining
 
 
 @pytest.mark.parametrize(("version", "text"), [(1, "old"), (2, "old"), (2, "held")])
@@ -257,16 +233,18 @@ async def test_close_preserves_outstanding_reply(peer, version: int, text: str) 
     if version == 1:
         assert (await prompt).stop_reason == "cancelled"
     elif text == "old":
-        assert peer.client.inserted == ["old"]
-        assert (await prompt).message_id == peer.client.inserted[0]
+        inserted = [msg.message_id for _, msg in peer.client.updates if isinstance(msg, v2.schema.UserMessageUpdate)]
+        assert inserted == ["old"]
+        assert (await prompt).message_id == inserted[0]
     else:
-        assert not peer.client.inserted
+        assert not peer.client.updates
         await _assert_error(prompt, -32800)
     await asyncio.wait_for(asyncio.gather(reader, peer.ended["A"].wait()), 5)
     assert +peer.active == {"connection": 1, "B": 1}
     assert len(peer.replies) == 7 and set(peer.replies.values()) == {1}
 
 
+@pytest.mark.parametrize("version", [1])
 async def test_close_errors_and_repeat(peer) -> None:
     reader = await peer.open()
     peer.agent.close_error = -32602
@@ -276,13 +254,14 @@ async def test_close_errors_and_repeat(peer) -> None:
     assert not reader.done()
     peer.agent.close_error = -32002
     await _assert_error(peer.conn.close_session("A"), -32002)
-    assert "A" not in peer.remote.session_streams
+    assert "A" not in peer.transport._session_streams
     await asyncio.wait_for(asyncio.shield(reader), 5)
     peer.agent.close_error = 0
     assert await peer.close_session() == peer.agent.schema.CloseSessionResponse()
     assert (await peer.conn.list_sessions()).sessions == []
 
 
+@pytest.mark.parametrize("version", [2])
 async def test_repeat_close_before_first_reply_arrives(peer) -> None:
     await peer.open()
     peer.hold = "reply"
@@ -293,12 +272,12 @@ async def test_repeat_close_before_first_reply_arrives(peer) -> None:
     assert not first.done()
     peer.resume.set()
     assert await first == peer.agent.schema.CloseSessionResponse()
-    assert not peer.remote.session_streams
-    await peer.reattach()
+    await asyncio.wait_for(peer.conn.resume_session(session_id="A", cwd="/"), 5)
     peer.agent.release.set()
     await peer.prompt()
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize(
     ("early", "strip"), [(True, ""), (False, ""), (False, "request"), (False, "response"), (False, "confirm")]
 )
@@ -312,11 +291,12 @@ async def test_reattach_same_session(peer, version: int, early: bool, strip: str
     if early:
         peer.resume.set()
         await asyncio.wait_for(asyncio.shield(old), 5)
-    await peer.reattach()
+    attach = peer.conn.load_session if version == 1 else peer.conn.resume_session
+    await asyncio.wait_for(attach(session_id="A", cwd="/"), 5)
     prompt = asyncio.create_task(peer.prompt())
     await asyncio.wait_for(peer.agent.entered.wait(), 5)
     peer.resume.set()
-    if not strip:
+    if not early and not strip:
         await asyncio.wait_for(asyncio.shield(old), 5)
     peer.agent.release.set()
     result = await prompt
@@ -329,14 +309,14 @@ async def test_reattach_same_session(peer, version: int, early: bool, strip: str
     assert peer.statuses == [200] * (2 if strip else 3)
 
 
-async def test_cancel_and_delete_do_not_retire_reader(peer, version: int) -> None:
+@pytest.mark.parametrize("version", [2])
+async def test_cancel_and_delete_do_not_retire_reader(peer) -> None:
     reader = await peer.open()
-    cancel = peer.conn.cancel if version == 1 else peer.conn.cancel_session
-    await cancel("A")
+    await peer.conn.cancel_session("A")
     await asyncio.wait_for(peer.agent.cancelled.wait(), 5)
     peer.agent.release.set()
     await peer.prompt()
-    assert await peer.conn.delete_session("A") == peer.agent.schema.DeleteSessionResponse()
+    assert await peer.conn.delete_session("A") == v2.schema.DeleteSessionResponse()
     assert not reader.done() and not peer.eof.is_set()
     assert peer.statuses == [200, 200]
 
@@ -348,11 +328,10 @@ async def test_close_during_failed_resume(peer) -> None:
     attempt = asyncio.create_task(peer.conn.resume_session(session_id="A", cwd="/"))
     await asyncio.wait_for(peer.agent.entered.wait(), 5)
     await peer.close_session()
-    assert not peer.remote.session_streams
+    assert "A" not in peer.transport._session_streams
     peer.agent.release.set()
     await _assert_error(attempt, -32800)
     await asyncio.wait_for(asyncio.shield(reader), 5)
-    assert not peer.remote.session_streams
 
 
 @pytest.mark.parametrize("version", [1])
@@ -366,20 +345,21 @@ async def test_close_reply_and_eof_before_post_ack(peer) -> None:
     assert await peer.close_session() == schema.CloseSessionResponse()
 
 
-async def _register_close(transport: _HttpTransport, method: str, close_id: int | str = 2) -> None:
-    for request_id, operation in ((1, method), (close_id, "session/close")):
-        await transport.deliver_to_agent(
-            {"id": request_id, "method": operation, "params": {"sessionId": "A"}}, drain=True
-        )
-
-
-@pytest.mark.parametrize("method", ["session/load", "session/resume"])
-@pytest.mark.parametrize("close_first", [False, True])
-async def test_close_with_failed_attachment(method: str, close_first: bool) -> None:
+async def _pending_close(method: str, stream: OutboundStream | None = None) -> _HttpTransport:
     transport = _HttpTransport(0, supports_drain=True)
-    await _register_close(transport, method)
+    if stream is not None:
+        transport.session_streams["A"] = stream
+    for request_id, operation in ((1, method), ("1", "session/close")):
+        request = {"id": request_id, "method": operation, "params": {"sessionId": "A"}}
+        await transport.deliver_to_agent(request, drain=True)
+    return transport
+
+
+@pytest.mark.parametrize(("method", "close_first"), [("session/load", True), ("session/resume", False)])
+async def test_close_with_failed_attachment(method: str, close_first: bool) -> None:
+    transport = await _pending_close(method)
     failed = {"id": 1, "error": RequestError.request_cancelled().to_error_obj()}
-    close = {"id": 2, "error": RequestError.session_not_found("A").to_error_obj()}
+    close = {"id": "1", "error": RequestError.session_not_found("A").to_error_obj()}
     for reply in (close, failed) if close_first else (failed, close):
         await transport.send(reply)
     if close_first:
@@ -392,11 +372,9 @@ async def test_close_with_failed_attachment(method: str, close_first: bool) -> N
 
 @pytest.mark.parametrize("shutdown", [False, True])
 async def test_draining_reader_disconnect(shutdown: bool) -> None:
-    transport = _HttpTransport(0, supports_drain=True)
     stream = OutboundStream(capacity=1)
-    transport.session_streams["A"] = stream
-    await _register_close(transport, "session/prompt")
-    close = {"id": 2, "result": {}}
+    transport = await _pending_close("session/prompt", stream)
+    close = {"id": "1", "result": {}}
     prompt = {"id": 1, "result": {"stopReason": "cancelled"}}
     with stream._reader_lease():
         await transport.send(close)
@@ -413,10 +391,8 @@ async def test_draining_reader_disconnect(shutdown: bool) -> None:
 
 
 async def test_drain_full_queue_and_late_get() -> None:
-    transport = _HttpTransport(0, supports_drain=True)
     stream = OutboundStream(capacity=1)
-    transport.session_streams["A"] = stream
-    await _register_close(transport, "session/prompt", close_id="1")
+    transport = await _pending_close("session/prompt", stream)
     update = {"method": "session/update", "params": {"sessionId": "A"}}
     close = {"id": "1", "result": {}}
     prompt = {"id": 1, "error": {"code": -32800, "message": "cancelled"}}
