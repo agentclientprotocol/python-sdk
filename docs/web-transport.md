@@ -48,11 +48,13 @@ On Streamable HTTP, a `session/fork` reply arrives on the connection stream, eve
 
 ### Closing an HTTP session
 
-With compatible Python HTTP peers, `await conn.close_session(session_id)` lets the server end that session's SSE GET after delivering the close reply, outstanding replies and queued messages. A prompt reply can arrive after the close reply. Keep awaiting any pending prompts. Other sessions and `session/list` remain usable on the same connection. You can load or resume the same ID while the old GET finishes.
+With compatible Python HTTP peers, `await conn.close_session(session_id)` lets the server end that session's SSE GET after delivering the close reply, outstanding replies and queued messages. Keep awaiting pending prompts, which can finish after the close reply. Other sessions and `session/list` remain usable on the same connection.
+
+You can load or resume the same ID while the old GET finishes. If you issued several concurrent closes for that ID, await all their replies before reattaching. A duplicate close can return on the connection stream before the original reply reaches the session reader.
 
 HTTP 202 only acknowledges the POST. The RPC result determines whether to drain. A `session/close` error with code `-32002` (unknown session) also releases the stream and still reaches the caller as `RequestError`. Other errors, including `-32602`, leave the stream open. Neither `session/cancel` nor `session/delete` triggers this cleanup.
 
-The Python client and ASGI server use an experimental HTTP extension, `Acp-Python-Session-Drain: 1`. The client offers it on `initialize`, the server echoes it, and the client confirms it when closing a session with an active reader. Only a successful close reply received on that reader retires it. If the server saw the offer but no confirmation, it replies on the connection stream and leaves the GET open.
+The Python client and ASGI server use an experimental HTTP extension, `Acp-Python-Session-Drain: 1`. The client offers it on `initialize`, the server echoes it, and the client confirms it when closing a session with an active reader. The client retires that reader when it receives success or `-32002` on the reader itself. If the server saw the offer but no confirmation, it replies on the connection stream and leaves the GET open.
 
 Older peers and proxies that strip the header fall back to reusing the session GET. It can stay open until the connection closes. Forward the header in both directions to enable cleanup. This header is specific to the Python SDK.
 

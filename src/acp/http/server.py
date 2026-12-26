@@ -257,23 +257,23 @@ class _HttpTransport:
         self.connection_stream = OutboundStream()
         self.session_streams: dict[str, OutboundStream] = {}
         self._pending_routes: dict[str, _SessionRoute] = {}
-        self._draining: set[OutboundStream] = set()
-        self._relays: set[asyncio.Task[None]] = set()
+        self._draining: dict[OutboundStream, asyncio.Task[None] | None] = {}
         # Pending session/load and session/resume requests, keyed by request id.
         self._pending_loads: dict[str, str] = {}
         self._provisional_sessions: set[str] = set()
         self._unconfirmed_get_sessions: set[str] = set()
 
-    def _current_stream(self, session_id: str) -> OutboundStream | None:
+    def _detach_if_draining(self, session_id: str) -> OutboundStream | None:
+        """Keep a draining stream available until its first GET attaches."""
         stream = self.session_streams.get(session_id)
         if stream is not None and stream._draining and stream._reader_attached:
             del self.session_streams[session_id]
-            self._draining.add(stream)
+            self._draining[stream] = None
             return None
         return stream
 
     def get_or_create_session_stream(self, session_id: str) -> OutboundStream:
-        stream = self._current_stream(session_id)
+        stream = self._detach_if_draining(session_id)
         if stream is not None:
             return stream
         stream = OutboundStream()
@@ -286,12 +286,11 @@ class _HttpTransport:
             if self.session_streams.get(session_id) is stream:
                 del self.session_streams[session_id]
             if not self._closed and (stream._pending or not stream._queue.empty()):
-                self._draining.add(stream)
                 relay = asyncio.create_task(self._relay_replies(stream))
-                self._relays.add(relay)
-                relay.add_done_callback(self._relays.discard)
+                self._draining[stream] = relay
+                relay.add_done_callback(lambda _: self._draining.pop(stream, None))
             else:
-                self._draining.discard(stream)
+                self._draining.pop(stream, None)
             return
         if self.session_streams.get(session_id) is not stream:
             return
@@ -302,11 +301,8 @@ class _HttpTransport:
 
     async def _relay_replies(self, stream: OutboundStream) -> None:
         """Finish a disconnected session reader's drain on the connection stream."""
-        try:
-            async for message in stream.iterate():
-                await self.connection_stream.push(message)
-        finally:
-            self._draining.discard(stream)
+        async for message in stream.iterate():
+            await self.connection_stream.push(message)
 
     async def receive(self) -> dict[str, Any] | None:
         return await self._incoming.get()
@@ -339,8 +335,9 @@ class _HttpTransport:
         if self.session_streams.get(session_id) is stream:
             if route.close and _close_succeeded(message):
                 stream._draining = True
+                self._provisional_sessions.discard(session_id)
                 self._unconfirmed_get_sessions.discard(session_id)
-                self._current_stream(session_id)
+                self._detach_if_draining(session_id)
             elif "result" in message:
                 self._unconfirmed_get_sessions.discard(session_id)
         try:
@@ -378,7 +375,7 @@ class _HttpTransport:
                 key = message_id_key(message["id"])
                 if message["method"] in SESSION_ATTACH_METHODS:
                     self._pending_loads[key] = session_id
-                    if self._current_stream(session_id) is None:
+                    if self._detach_if_draining(session_id) is None:
                         # Allow clients to open a GET as soon as replay starts.
                         self.session_streams[session_id] = OutboundStream()
                         self._provisional_sessions.add(session_id)
@@ -386,7 +383,7 @@ class _HttpTransport:
                     # A fork names its source, not the destination for its reply.
                     close = message["method"] == AGENT_METHODS["session_close"]
                     unconfirmed_close = close and self.supports_drain and not drain
-                    stream = self._current_stream(session_id)
+                    stream = self._detach_if_draining(session_id)
                     if stream is not None and not stream._draining and not unconfirmed_close:
                         stream._pending += 1
                         self._pending_routes[key] = _SessionRoute(session_id, stream, close and drain)
@@ -406,9 +403,8 @@ class _HttpTransport:
         for stream in (*self.session_streams.values(), *self._draining):
             stream.close()
         self.session_streams.clear()
+        await asyncio.gather(*(task for task in self._draining.values() if task is not None))
         self._draining.clear()
-        if self._relays:
-            await asyncio.gather(*self._relays)
 
 
 class AcpServer:
