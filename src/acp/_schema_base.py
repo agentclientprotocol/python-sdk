@@ -19,25 +19,6 @@ from ._deserialize import is_wire_validation, track_defaulted_fields, use_defaul
 
 ElicitationContent = dict[str, str | int | float | bool | list[str]]
 
-_SUBAGENT_PATCH_FIELDS = (
-    "title",
-    "description",
-    "capabilities",
-    "state",
-    "cwd",
-    "additional_directories",
-    "field_meta",
-)
-_SESSION_MESSAGE_PATCH_FIELDS = (
-    "sender_session_id",
-    "recipient_session_id",
-    "sender_message_id",
-    "recipient_message_id",
-    "content",
-    "field_meta",
-)
-_COMPACTION_PATCH_FIELDS = ("summary", "error", "field_meta")
-
 
 class BaseModel(pydantic.BaseModel):
     """Runtime behavior shared by generated ACP schema models."""
@@ -52,12 +33,22 @@ class BaseModel(pydantic.BaseModel):
     }
     _preserved_null_fields: ClassVar[dict[str, tuple[str, ...]]] = {
         **_shared_preserved_null_fields,
-        "SubagentUpdate": _SUBAGENT_PATCH_FIELDS,
-        "SessionUpdateSubagentUpdate": _SUBAGENT_PATCH_FIELDS,
-        "SessionMessage": _SESSION_MESSAGE_PATCH_FIELDS,
-        "SessionUpdateSessionMessage": _SESSION_MESSAGE_PATCH_FIELDS,
-        "CompactionUpdate": _COMPACTION_PATCH_FIELDS,
-        "SessionUpdateCompactionUpdate": _COMPACTION_PATCH_FIELDS,
+        **dict.fromkeys(
+            ("SubagentUpdate", "SessionUpdateSubagentUpdate"),
+            ("title", "description", "capabilities", "state", "cwd", "additional_directories", "field_meta"),
+        ),
+        **dict.fromkeys(
+            ("SessionMessage", "SessionUpdateSessionMessage"),
+            (
+                "sender_session_id",
+                "recipient_session_id",
+                "sender_message_id",
+                "recipient_message_id",
+                "content",
+                "field_meta",
+            ),
+        ),
+        **dict.fromkeys(("CompactionUpdate", "SessionUpdateCompactionUpdate"), ("summary", "error", "field_meta")),
     }
 
     _reserved_tags: ClassVar[dict[str, tuple[str, frozenset[str]]]] = {
