@@ -26,13 +26,16 @@ from typing import TYPE_CHECKING, Any
 from .._jsonrpc import error_response
 from .._sse import parse_sse_stream
 from ..exceptions import RequestError
+from ..meta import AGENT_METHODS
 from .protocol import (
+    _DRAIN_HEADER,
     CONNECTION_ID_HEADER,
     CONTENT_TYPE_JSON,
     CONTENT_TYPE_SSE,
     LOAD_SESSION_METHOD,
     SESSION_ATTACH_METHODS,
     SESSION_ID_HEADER,
+    _close_succeeded,
     is_initialize_request,
     is_response_message,
     message_id_key,
@@ -83,7 +86,9 @@ class _HttpStreamTransport:
         self._closed = False
         self._inbox: asyncio.Queue[Any] = asyncio.Queue()
         self._stream_tasks: set[asyncio.Task[None]] = set()
-        self._session_streams: set[str] = set()
+        self._session_streams: dict[str, asyncio.Task[None]] = {}
+        self._supports_drain = False
+        self._pending_closes: dict[str, tuple[str, asyncio.Task[None]]] = {}
         # Pending session/load and session/resume requests, keyed by request id.
         self._pending_loads: dict[str, str] = {}
         # Incoming server->client requests with a sessionId, so responses echo Acp-Session-Id.
@@ -119,6 +124,8 @@ class _HttpStreamTransport:
         if self._closed:
             return
         self._closed = True
+        self._pending_closes.clear()
+        self._session_streams.clear()
         self._pending_loads.clear()
         self._server_request_sessions.clear()
         for task in list(self._stream_tasks):
@@ -142,7 +149,7 @@ class _HttpStreamTransport:
     # -- Internals ----------------------------------------------------------
 
     async def _send_initialize(self, message: dict[str, Any]) -> None:
-        headers = {"Content-Type": CONTENT_TYPE_JSON, **self._extra_headers}
+        headers = {"Content-Type": CONTENT_TYPE_JSON, **self._extra_headers, _DRAIN_HEADER: "1"}
         response = await self._client.post(self._url, json=message, headers=headers)
         if response.status_code != 200:
             raise AcpHttpStatusError(response.status_code, "initialize failed")
@@ -150,6 +157,7 @@ class _HttpStreamTransport:
         if not connection_id:
             raise AcpHttpStatusError(response.status_code, f"missing {CONNECTION_ID_HEADER} header")
         self._connection_id = connection_id
+        self._supports_drain = response.headers.get(_DRAIN_HEADER) == "1"
         body = response.json()
         # Enqueue the initialize result so the core correlates it by id.
         self._inbox.put_nowait(body)
@@ -165,29 +173,47 @@ class _HttpStreamTransport:
             session_id = self._server_request_sessions.pop(message_id_key(message["id"]), None)
         else:
             session_id = session_id_from_params(message.get("params"))
+        closing = self._supports_drain and method == AGENT_METHODS["session_close"] and "id" in message
         if session_id is not None:
             headers[SESSION_ID_HEADER] = session_id
             # TypeScript and Rust HTTP servers route session-scoped replies
             # (such as session/resume or session/delete on a fresh connection)
             # to the session SSE stream; ensure it is open before POSTing.
             # Keep session/load deferred so connection-stream replay finishes first.
-            if not is_response_message(message) and method != LOAD_SESSION_METHOD:
+            if not closing and not is_response_message(message) and method != LOAD_SESSION_METHOD:
                 self._open_stream(session_id=session_id)
-        response = await self._client.post(self._url, json=message, headers=headers)
+        if closing and session_id is not None and session_id in self._session_streams:
+            response = await self._post_close(message, headers, session_id)
+        else:
+            response = await self._client.post(self._url, json=message, headers=headers)
         if response.status_code not in (200, 202):
             raise AcpHttpStatusError(response.status_code, f"POST {method} failed")
         # Some servers may answer initialize-like 200 bodies; for 200 with a body enqueue it.
         if response.status_code == 200 and response.content:
             self._handle_incoming(response.json())
 
+    async def _post_close(self, message: dict[str, Any], headers: dict[str, str], session_id: str) -> httpx2.Response:
+        key = message_id_key(message["id"])
+        reader = self._session_streams[session_id]
+        self._pending_closes[key] = session_id, reader
+        headers[_DRAIN_HEADER] = "1"
+        try:
+            response = await self._client.post(self._url, json=message, headers=headers)
+        except BaseException:
+            self._pending_closes.pop(key, None)
+            raise
+        if response.status_code != 202:
+            self._pending_closes.pop(key, None)
+        return response
+
     def _open_stream(self, *, session_id: str | None) -> None:
         if self._closed:
             return
-        if session_id is not None:
-            if session_id in self._session_streams:
-                return
-            self._session_streams.add(session_id)
+        if session_id is not None and session_id in self._session_streams:
+            return
         task = asyncio.ensure_future(self._consume_stream(session_id=session_id))
+        if session_id is not None:
+            self._session_streams[session_id] = task
         self._stream_tasks.add(task)
         task.add_done_callback(self._stream_tasks.discard)
 
@@ -224,7 +250,8 @@ class _HttpStreamTransport:
         close, so their EOF is not treated as a connection-level disconnect.
         """
         if session_id is not None:
-            self._session_streams.discard(session_id)
+            if self._session_streams.get(session_id) is asyncio.current_task():
+                del self._session_streams[session_id]
             return
         if not self._closed:
             self._pending_loads.clear()
@@ -239,6 +266,11 @@ class _HttpStreamTransport:
         # Load and resume responses may omit sessionId; the ID is in the request.
         if is_response_message(message):
             key = message_id_key(message["id"])
+            closing = self._pending_closes.pop(key, None)
+            if closing is not None and _close_succeeded(message):
+                session_id, reader = closing
+                if asyncio.current_task() is reader and self._session_streams.get(session_id) is reader:
+                    del self._session_streams[session_id]
             loaded = self._pending_loads.pop(key, None)
             if loaded is not None and "result" in message:
                 self._open_stream(session_id=loaded)

@@ -21,7 +21,7 @@ from starlette.websockets import WebSocket
 from .._jsonrpc import error_response
 from ..exceptions import RequestError
 from ..ws.server import handle_websocket
-from .protocol import ACP_ENDPOINT_PATH, CONNECTION_ID_HEADER, CONTENT_TYPE_SSE, SESSION_ID_HEADER
+from .protocol import _DRAIN_HEADER, ACP_ENDPOINT_PATH, CONNECTION_ID_HEADER, CONTENT_TYPE_SSE, SESSION_ID_HEADER
 from .server import AcpServer, AgentFactory
 
 if TYPE_CHECKING:
@@ -70,8 +70,9 @@ async def _post(server: AcpServer, request: Request) -> Response:
         message = await request.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
         return JSONResponse(error_response(RequestError.parse_error()), status_code=400)
-    return await server.handle_post(
+    return await server._handle_post(
         message,
+        drain=request.headers.get(_DRAIN_HEADER) == "1",
         content_type=request.headers.get("content-type"),
         connection_id=request.headers.get(CONNECTION_ID_HEADER),
         session_id=request.headers.get(SESSION_ID_HEADER),

@@ -35,6 +35,7 @@ __all__ = [
 # Header names (case-insensitive on the wire; we normalize to these spellings).
 CONNECTION_ID_HEADER = "Acp-Connection-Id"
 SESSION_ID_HEADER = "Acp-Session-Id"
+_DRAIN_HEADER = "Acp-Python-Session-Drain"
 
 # MIME types.
 CONTENT_TYPE_JSON = "application/json"
@@ -83,6 +84,11 @@ def is_initialize_request(message: dict[str, Any]) -> bool:
 def is_response_message(message: dict[str, Any]) -> bool:
     """True if the message is a JSON-RPC response (has ``id`` and no ``method``)."""
     return "id" in message and "method" not in message
+
+
+def _close_succeeded(message: dict[str, Any]) -> bool:
+    error = message.get("error")
+    return "result" in message or (isinstance(error, dict) and error.get("code") == -32002)
 
 
 def method_requires_session_header(method: str | None) -> bool:
