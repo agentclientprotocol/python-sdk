@@ -66,6 +66,7 @@ if __name__ == "__main__":
 ```python
 import asyncio
 import sys
+from pathlib import Path
 from typing import Any
 
 from acp import PROTOCOL_VERSION, Client, spawn_agent_process
@@ -80,7 +81,7 @@ class SimpleClient(Client):
 async def main() -> None:
     async with spawn_agent_process(SimpleClient(), sys.executable, "examples/echo_agent.py") as (conn, _proc):
         await conn.initialize(protocol_version=PROTOCOL_VERSION)
-        session = await conn.new_session(cwd=".", mcp_servers=[])
+        session = await conn.new_session(cwd=str(Path.cwd()), mcp_servers=[])
         await conn.prompt(session_id=session.session_id, prompt=[TextContentBlock(text="Hello ACP!")])
 
 
