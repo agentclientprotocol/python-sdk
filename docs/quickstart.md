@@ -60,7 +60,7 @@ async def main() -> None:
     script = Path("examples/echo_agent.py")
     async with spawn_agent_process(SimpleClient(), sys.executable, str(script)) as (conn, _proc):
         await conn.initialize(protocol_version=PROTOCOL_VERSION)
-        session = await conn.new_session(cwd=str(script.parent), mcp_servers=[])
+        session = await conn.new_session(cwd=str(script.resolve().parent), mcp_servers=[])
         await conn.prompt(session_id=session.session_id, prompt=[TextContentBlock(text="Hello from spawn!")])
 
 
