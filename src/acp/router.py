@@ -71,6 +71,8 @@ class Route:
         if self.func is None:
             if self.optional:
                 return self.default_result
+            if self.kind == "notification":
+                return None
             raise RequestError.method_not_found(self.method)
         if self.warn_unstable:
             warnings.warn(
@@ -120,8 +122,7 @@ class MessageRouter:
                     attr,
                     validate_params=metadata.validate_params,
                     adapt_params=metadata.adapt_params,
-                    # An inherited notification stub is a no-op, but a request must not report success.
-                    stub=member if metadata.kind == "request" else None,
+                    stub=member,
                 ),
                 kind=metadata.kind,
                 optional=metadata.optional,
@@ -144,7 +145,7 @@ class MessageRouter:
         @router.handle_extension_notification
         async def _handle_extension_notification(name: str, payload: dict[str, Any]) -> None:
             ext = getattr(obj, "ext_notification", None)
-            if ext is not None:
+            if ext is not None and not _is_stub(ext, getattr(protocol, "ext_notification", None)):
                 await ext(name, payload)
 
         return router
