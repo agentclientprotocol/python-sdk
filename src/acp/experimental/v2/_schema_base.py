@@ -39,6 +39,8 @@ def _required_literal_fields(model_cls: type[pydantic.BaseModel]) -> tuple[tuple
 class BaseModel(_BaseModel):
     """Runtime behavior shared by generated ACP v2 schema models."""
 
+    _preserved_null_fields = _BaseModel._shared_preserved_null_fields
+
     # datamodel-code-generator does not emit the `not` constraints used by ACP's
     # open unions, so catch-all variants must reject tags owned by known variants.
     _reserved_tags: ClassVar[dict[str, tuple[str, frozenset[str]]]] = {
