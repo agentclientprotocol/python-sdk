@@ -2,6 +2,8 @@
 
 The stable v1 bindings track [`schema-v1.39.1`](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v1.39.1). Handlers and connection methods accept expanded snake_case parameters, and extra keyword arguments serialize into JSON-RPC `_meta`.
 
+For v1 requests with no required fields, such as `session/list`, peers can omit `params`, send `null`, or send `{}`. Requests such as `session/new` still require their mandatory fields and return JSON-RPC invalid params (`-32602`) if those fields are missing.
+
 ## Unstable protocol methods
 
 Core session, authentication, filesystem, and terminal methods work out of the box, including `session/delete` (`delete_session`), `session/options` (`session_options`), `session/set_title` (`set_session_title`), `logout`, `auth/status` (`auth_status`), and `auth/status_update` (`auth_status_update`). Unstable protocol methods—such as session `fork`/`archive`/`unarchive`/`status`, `providers/*`, `quota/status`, `quota/status_update`, elicitation, and `mcp/message`—are enabled on the receiving connection by passing `use_unstable_protocol=True`:
