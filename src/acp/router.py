@@ -30,9 +30,16 @@ def _warn_legacy_handler(obj: Any, attr: str) -> None:
     )
 
 
-def _resolve_handler(obj: Any, attr: str) -> tuple[AsyncHandler | None, str, bool]:
+def _is_stub(func: Any, stub: Any) -> bool:
+    """Whether ``func`` is the protocol's own method, inherited without an implementation."""
+    return stub is not None and getattr(func, "__func__", func) is stub
+
+
+def _resolve_handler(obj: Any, attr: str, stub: Any = None) -> tuple[AsyncHandler | None, str, bool]:
     legacy_api = False
     func = getattr(obj, attr, None)
+    if _is_stub(func, stub):
+        func = None
     if func is None and "_" in attr:
         attr = to_camel_case(attr)
         func = getattr(obj, attr, None)
@@ -64,6 +71,8 @@ class Route:
         if self.func is None:
             if self.optional:
                 return self.default_result
+            if self.kind == "notification":
+                return None
             raise RequestError.method_not_found(self.method)
         if self.warn_unstable:
             warnings.warn(
@@ -72,6 +81,8 @@ class Route:
                 stacklevel=3,
             )
             raise RequestError.method_not_found(self.method)
+        if self.kind == "request" and params is None:
+            params = {}
         result = await self.func(params)
         if self.adapt_result is not None and self.kind == "request":
             return self.adapt_result(result)
@@ -113,6 +124,7 @@ class MessageRouter:
                     attr,
                     validate_params=metadata.validate_params,
                     adapt_params=metadata.adapt_params,
+                    stub=member,
                 ),
                 kind=metadata.kind,
                 optional=metadata.optional,
@@ -128,14 +140,14 @@ class MessageRouter:
         @router.handle_extension_request
         async def _handle_extension_request(name: str, payload: dict[str, Any]) -> Any:
             ext = getattr(obj, "ext_method", None)
-            if ext is None:
+            if ext is None or _is_stub(ext, getattr(protocol, "ext_method", None)):
                 raise RequestError.method_not_found(f"_{name}")
             return await ext(name, payload)
 
         @router.handle_extension_notification
         async def _handle_extension_notification(name: str, payload: dict[str, Any]) -> None:
             ext = getattr(obj, "ext_notification", None)
-            if ext is not None:
+            if ext is not None and not _is_stub(ext, getattr(protocol, "ext_notification", None)):
                 await ext(name, payload)
 
         return router
@@ -148,8 +160,9 @@ class MessageRouter:
         *,
         validate_params: Callable[[Any], BaseModel] | None = None,
         adapt_params: Callable[[BaseModel], dict[str, Any]] | None = None,
+        stub: Any = None,
     ) -> AsyncHandler | None:
-        func, attr, legacy_api = _resolve_handler(obj, attr)
+        func, attr, legacy_api = _resolve_handler(obj, attr, stub)
         if func is None:
             return None
         validate = validate_params or functools.partial(

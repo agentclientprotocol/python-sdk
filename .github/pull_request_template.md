@@ -1,6 +1,6 @@
 ## Summary
 
-<!-- What does this change do? Keep it short. -->
+<!-- What does this change do, and what real usage, peer SDK pattern, or spec requirement motivates it? Keep it short. -->
 
 
 ## Related issues
@@ -30,6 +30,7 @@ Attach screenshots/GIFs when the change affects UX.
 ## Checklist
 
 - [ ] Conventional Commit title (e.g. `feat:`, `fix:`).
+- [ ] Grounded in real downstream usage, ACP spec/TCK, or established peer SDK patterns (see `CONTRIBUTING.md`).
 - [ ] Tests cover the change or are not required (explain above).
 - [ ] Docs/examples updated when behaviour is user-facing.
 - [ ] Schema regenerations (`make gen-all`) are called out if applicable.
