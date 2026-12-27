@@ -8,10 +8,13 @@ ACP flow over both the Streamable HTTP and WebSocket transports.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
 import pytest
+from starlette.responses import StreamingResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from acp import RequestError, connect_to_agent
 from acp._sse import parse_sse_stream
@@ -117,6 +120,83 @@ async def test_http_loopback_prompt_streams_and_permission(serve_asgi) -> None:
         assert client.updates, "expected a session/update notification over SSE"
         assert client.permission_requested, "expected a server->client permission request"
     finally:
+        await conn.close()
+        await transport.close()
+
+
+def _end_first_session_sse_get(
+    app: ASGIApp, session_id: bytes, opened: asyncio.Event, finish: asyncio.Event
+) -> ASGIApp:
+    """ASGI wrapper that simulates an intermediary closing a session's first SSE GET."""
+
+    async def body() -> AsyncIterator[bytes]:
+        opened.set()
+        yield b": open\n\n"
+        await finish.wait()
+
+    async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "GET"
+            and dict(scope.get("headers", ())).get(b"acp-session-id") == session_id
+            and not opened.is_set()
+        ):
+            await StreamingResponse(body(), media_type="text/event-stream")(scope, receive, send)
+            return
+        await app(scope, receive, send)
+
+    return wrapped
+
+
+@pytest.mark.asyncio
+async def test_http_session_sse_eof_settles_prompt_and_reopens(serve_asgi) -> None:
+    stream_a_open, end_stream_a, finish_prompts = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started = {"A": asyncio.Event(), "B": asyncio.Event()}
+    sessions = iter(("A", "B"))
+    a_calls = 0
+
+    class Agent(TestAgent):
+        async def new_session(self, **kwargs: Any) -> NewSessionResponse:
+            return NewSessionResponse(session_id=next(sessions))
+
+        async def prompt(self, session_id: str, prompt: Any, **kwargs: Any) -> PromptResponse:
+            nonlocal a_calls
+            first_a = session_id == "A" and a_calls == 0
+            a_calls += session_id == "A"
+            started[session_id].set()
+            if first_a or session_id == "B":
+                await finish_prompts.wait()
+            return PromptResponse(stop_reason="max_tokens" if first_a else "end_turn")
+
+    app = _end_first_session_sse_get(create_asgi_app(lambda _: Agent()), b"A", stream_a_open, end_stream_a)
+    server = await serve_asgi(app)
+    transport = create_http_stream(server.http_url)
+    conn = connect_to_agent(TestClient(), transport)
+    tasks: dict[str, asyncio.Task[PromptResponse]] = {}
+    try:
+        await asyncio.wait_for(conn.initialize(protocol_version=1), timeout=5)
+        for sid in ("A", "B"):
+            assert (await asyncio.wait_for(conn.new_session(cwd=".", mcp_servers=[]), timeout=5)).session_id == sid
+            tasks[sid] = asyncio.create_task(conn.prompt(session_id=sid, prompt=[]))
+            await asyncio.wait_for(started[sid].wait(), timeout=5)
+
+        await asyncio.wait_for(stream_a_open.wait(), timeout=5)
+        end_stream_a.set()
+
+        with pytest.raises(RequestError, match="Session SSE stream closed") as exc_info:
+            await asyncio.wait_for(tasks["A"], timeout=5)
+        assert isinstance(exc_info.value, RequestError)
+        assert exc_info.value.code == -32603
+        assert exc_info.value.data == {"sessionId": "A"}
+
+        assert (await asyncio.wait_for(conn.list_sessions(), timeout=5)).sessions == []
+        finish_prompts.set()
+        assert (await asyncio.wait_for(tasks["B"], timeout=5)).stop_reason == "end_turn"
+        assert (await asyncio.wait_for(conn.prompt(session_id="A", prompt=[]), timeout=5)).stop_reason == "end_turn"
+    finally:
+        end_stream_a.set()
+        finish_prompts.set()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
         await conn.close()
         await transport.close()
 
