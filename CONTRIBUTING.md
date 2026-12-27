@@ -2,6 +2,22 @@
 
 Thanks for helping improve the Agent Client Protocol Python SDK! This guide mirrors the concise tone of the README/index so you can skim it quickly and get back to building.
 
+## Where your help matters most
+
+We welcome thoughtful, accountable contributions—whether written by hand or with AI assistance. Because maintainer review attention is our scarcest resource, we prioritize issues and pull requests grounded in real usage rather than speculative code scanning.
+
+The highest-value contributions typically come from three sources:
+
+1. **Established patterns from other ACP SDKs** — aligning with proven behavior in the TypeScript, Rust, or Java ACP SDKs, or closing concrete gaps against the upstream ACP specification and TCK.
+2. **Mature idioms from peer Python protocol SDKs** — bringing battle-tested Python runtime conventions (for example, from the MCP Python SDK) for stdio, HTTP/WebSocket, or asyncio lifecycle handling.
+3. **Real downstream problems** — fixes and designs worked backwards from an actual agent, client, or cross-SDK integration you run, rather than hypothetical edge cases constructed from reading source code.
+
+### Triage expectations and AI-assisted contributions
+
+AI tools are welcome as an aid, with a human contributor taking full ownership of accuracy, design fit, and follow-through. Please avoid using agents to scan the repository to file issues or open PRs for defensive hardening, synthetic edge cases, hot-path copies, or unstandardized protocol extensions.
+
+To keep maintainer bandwidth focused on grounded work, **issues and pull requests that look technically valid in isolation but lack a clear real-world use case—or introduce speculative complexity outside the protocol—may be closed without feedback.** If you are unsure whether a finding is worth tracking or building, please start in Discussions first so we can align before filing an issue or opening a PR.
+
 ## Ways to help
 
 - **Report bugs** — file an issue with repro steps, OS + Python versions, and any environment toggles.

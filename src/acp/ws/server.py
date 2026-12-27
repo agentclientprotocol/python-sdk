@@ -33,7 +33,11 @@ class _WebSocketTransport:
     async def send(self, message: dict[str, Any]) -> None:
         if self._ws.client_state == WebSocketState.DISCONNECTED:
             raise ConnectionError("Transport closed")
-        await self._ws.send_json(message)
+        try:
+            await self._ws.send_json(message)
+        except (WebSocketDisconnect, RuntimeError) as exc:
+            # Starlette and uvicorn raise RuntimeError for a send after the close.
+            raise ConnectionError("Transport closed") from exc
 
     async def receive(self) -> dict[str, Any] | None:
         while self._ws.client_state != WebSocketState.DISCONNECTED:
@@ -52,7 +56,7 @@ class _WebSocketTransport:
             except RequestError as error:
                 # A failed write must not discard valid messages buffered by ASGI.
                 if self._ws.application_state == WebSocketState.CONNECTED:
-                    with contextlib.suppress(WebSocketDisconnect):
+                    with contextlib.suppress(ConnectionError):
                         await self.send(error_response(error))
         return None
 

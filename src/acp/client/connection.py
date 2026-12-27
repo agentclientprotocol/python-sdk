@@ -7,9 +7,8 @@ from typing import Any, Literal, cast, final
 
 from .._transport import Transport
 from ..connection import Connection
-from ..exceptions import RequestError
 from ..interfaces import Agent, Client
-from ..meta import AGENT_METHODS, CLIENT_METHODS
+from ..meta import AGENT_METHODS
 from ..router import _resolve_handler, _warn_legacy_handler
 from ..schema import (
     AcpMcpServer,
@@ -90,7 +89,7 @@ class _SessionUpdateTracker:
     def __init__(self, client: Client) -> None:
         self._client = client
         self._session_update, self._session_update_attr, self._legacy_session_update = _resolve_handler(
-            client, "session_update"
+            client, "session_update", stub=Client.session_update
         )
         self._pending: dict[str, set[asyncio.Future[None]]] = {}
         self._current_update: ContextVar[asyncio.Future[None] | None] = ContextVar(
@@ -98,13 +97,13 @@ class _SessionUpdateTracker:
         )
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+        if self._session_update is None:
+            return
         completed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         pending = self._pending.setdefault(session_id, set())
         pending.add(completed)
         token = self._current_update.set(completed)
         try:
-            if self._session_update is None:
-                raise RequestError.method_not_found(CLIENT_METHODS["session_update"])
             if self._legacy_session_update:
                 _warn_legacy_handler(self._client, self._session_update_attr)
                 notification = SessionNotification(session_id=session_id, update=update, field_meta=kwargs or None)
