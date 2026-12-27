@@ -16,7 +16,7 @@ Check the peer's advertised capabilities from `initialize` before calling option
 
 ## Session update patches
 
-In `subagent_update`, `session_message`, and `compaction_update`, omit a patch field to keep its current value or pass `None` to clear it. This also applies to `field_meta` (`_meta`) on the update itself. When the client advertises `subagents`, the agent can clear a child's title by sending an update to its parent.
+In `subagent_update`, `session_message`, `compaction_update`, and `cursor_update`, omit a patch field to keep its current value or pass `None` to clear it. This also applies to `field_meta` (`_meta`) on the update itself. When the client advertises `subagents`, the agent can clear a child's title by sending an update to its parent.
 
 ```python
 from acp.schema import SessionUpdateSubagentUpdate

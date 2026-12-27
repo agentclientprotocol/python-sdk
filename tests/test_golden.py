@@ -482,11 +482,20 @@ def test_parent_addressed_subagent_update_golden(
             {"summary": None, "error": None, "_meta": None},
             "summary",
         ),
+        (
+            v1.CursorUpdate,
+            v2.schema.CursorUpdate,
+            "cursor_update",
+            {"cursorId": "cur-1"},
+            {"capabilities": None, "_meta": None},
+            None,
+        ),
     ],
-    ids=["subagent", "session-message", "compaction"],
+    ids=["subagent", "session-message", "compaction", "cursor"],
 )
 def test_v1_session_patch_wire_roundtrip(base, v2_base, tag, required, clear, array_field) -> None:
-    for patch in ({}, clear, {array_field: []}):
+    patches: tuple[dict[str, Any], ...] = ({}, clear) if array_field is None else ({}, clear, {array_field: []})
+    for patch in patches:
         fields = {**required, **patch}
         assert serialize_params(base.model_validate(fields)) == fields
         params = {"sessionId": "parent", "update": {"sessionUpdate": tag, **fields}}
@@ -645,7 +654,15 @@ def test_generated_field_descriptions_are_introspectable() -> None:
                     "_meta": None,
                 },
             },
-            {"sessionId": "s", "update": {"sessionUpdate": "cursor_update", "cursorId": "c1"}},
+            {
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": "c1",
+                    "capabilities": None,
+                    "_meta": None,
+                },
+            },
         ),
         (
             v1.AgentRequest,

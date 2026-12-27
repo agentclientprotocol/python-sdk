@@ -49,6 +49,7 @@ class BaseModel(pydantic.BaseModel):
             ),
         ),
         **dict.fromkeys(("CompactionUpdate", "SessionUpdateCompactionUpdate"), ("summary", "error", "field_meta")),
+        **dict.fromkeys(("CursorUpdate", "SessionUpdateCursorUpdate"), ("capabilities", "field_meta")),
     }
 
     _reserved_tags: ClassVar[dict[str, tuple[str, frozenset[str]]]] = {
