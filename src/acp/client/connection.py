@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Any, Literal, cast, final
 
@@ -93,6 +94,7 @@ class _SessionUpdateTracker:
             client, "session_update"
         )
         self._pending: dict[str, set[asyncio.Future[None]]] = {}
+        self._nested_prompts: dict[object, asyncio.Future[None]] = {}
         self._current_update: ContextVar[asyncio.Future[None] | None] = ContextVar(
             "acp_current_session_update", default=None
         )
@@ -119,11 +121,29 @@ class _SessionUpdateTracker:
             if not pending:
                 self._pending.pop(session_id, None)
 
-    async def wait(self, session_id: str) -> None:
+    @asynccontextmanager
+    async def track_prompt(self, session_id: str) -> AsyncIterator[None]:
         current = self._current_update.get()
-        notifications = tuple(
-            completed for completed in self._pending.get(session_id, set()) if completed is not current
-        )
+        # One handler may issue several concurrent prompts.
+        key = object()
+        exclude: set[asyncio.Future[None]] = set()
+        if current is not None and not current.done():
+            # Snapshot only handlers already awaiting a nested prompt. Waiting for one
+            # of them can create a cycle. Ordinary updates must still finish first.
+            self._nested_prompts[key] = current
+            exclude = set(self._nested_prompts.values())
+        try:
+            yield
+        except Exception:
+            await self._wait(session_id, exclude)
+            raise
+        else:
+            await self._wait(session_id, exclude)
+        finally:
+            self._nested_prompts.pop(key, None)
+
+    async def _wait(self, session_id: str, exclude: set[asyncio.Future[None]]) -> None:
+        notifications = self._pending.get(session_id, set()) - exclude
         if notifications:
             await asyncio.gather(*(asyncio.shield(completed) for completed in notifications))
 
@@ -301,18 +321,13 @@ class ClientSideConnection:
         ],
         **kwargs: Any,
     ) -> PromptResponse:
-        try:
-            response = await request_model(
+        async with self._session_updates.track_prompt(session_id):
+            return await request_model(
                 self._conn,
                 AGENT_METHODS["session_prompt"],
                 PromptRequest(prompt=prompt, session_id=session_id, field_meta=kwargs or None),
                 PromptResponse,
             )
-        except Exception:
-            await self._session_updates.wait(session_id)
-            raise
-        await self._session_updates.wait(session_id)
-        return response
 
     @param_model(ForkSessionRequest)
     async def fork_session(

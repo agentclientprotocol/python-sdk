@@ -12,6 +12,10 @@ await run_agent(MyAgent(), use_unstable_protocol=True)
 
 Check the peer's advertised capabilities from `initialize` before calling optional or unstable methods. Unimplemented request handlers return JSON-RPC method-not-found (`-32601`).
 
+## Prompt completion and session updates
+
+In v1, `ClientSideConnection.prompt()` waits for pending `session_update` handlers in the same session before returning a response or raising a request error. A handler can itself await a prompt. To avoid a circular wait, that nested prompt skips handlers that were already waiting on a prompt when it started. It still waits for ordinary updates in the same session.
+
 ## Session notices
 
 When a client advertises `ClientCapabilities(session=ClientSessionCapabilities(notices=NoticeCapabilities()))`, agents can send live advisory notices outside session history:

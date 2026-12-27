@@ -29,7 +29,7 @@ from acp import (
     WriteTextFileResponse,
     spawn_agent_process,
 )
-from acp.connection import Connection
+from acp.connection import Connection, StreamEvent
 from acp.core import AgentSideConnection, ClientSideConnection
 from acp.exceptions import RequestError
 from acp.schema import (
@@ -343,6 +343,78 @@ async def test_notification_can_await_nested_request(server):
     await server.server_writer.drain()
     assert (await asyncio.wait_for(outer_request, timeout=1)).stop_reason == "end_turn"
     await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_inner", [False, True])
+async def test_nested_prompts_wait_for_their_own_updates(server, fail_inner: bool) -> None:
+    completed: list[str] = []
+
+    class _UpdatingAgent(Agent):
+        async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
+            question = prompt[0].text
+            if question == "inner":
+                if fail_inner:
+                    raise RequestError.internal_error()
+            else:
+                follow_up = "middle" if question == "outer" else "inner"
+                await agent.session_update(
+                    session_id=session_id, update=AgentMessageChunk(content=TextContentBlock(text=follow_up))
+                )
+            return PromptResponse(stop_reason="end_turn")
+
+    class _NestedClient(TestClient):
+        async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+            if fail_inner and update.content.text == "inner":
+                with pytest.raises(RequestError):
+                    await client.prompt(session_id=session_id, prompt=[update.content])
+            else:
+                await client.prompt(session_id=session_id, prompt=[update.content])
+            completed.append(update.content.text)
+
+    async with (
+        AgentSideConnection(_UpdatingAgent(), server.server_writer, server.server_reader) as agent,
+        ClientSideConnection(_NestedClient(), server.client_writer, server.client_reader) as client,
+    ):
+        request = client.prompt(session_id="sess", prompt=[TextContentBlock(text="outer")])
+        await asyncio.wait_for(request, timeout=1)
+        assert completed == ["inner", "middle"]
+
+
+@pytest.mark.asyncio
+async def test_nested_prompt_waits_for_independent_update(server, agent) -> None:
+    release = asyncio.Event()
+    replied = asyncio.Event()
+    finished = asyncio.Event()
+    order: list[str] = []
+
+    class _NestedClient(TestClient):
+        async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+            if update.content.text == "slow":
+                await release.wait()
+            else:
+                await client.prompt(session_id=session_id, prompt=[update.content])
+                finished.set()
+            order.append(update.content.text)
+
+    def observe(event: StreamEvent) -> None:
+        if "result" in event.message:
+            replied.set()
+
+    async with (
+        AgentSideConnection(agent, server.server_writer, server.server_reader) as peer,
+        ClientSideConnection(
+            _NestedClient(), server.client_writer, server.client_reader, observers=[observe]
+        ) as client,
+    ):
+        for text in ("slow", "nested"):
+            await peer.session_update(session_id="sess", update=AgentMessageChunk(content=TextContentBlock(text=text)))
+        await asyncio.wait_for(replied.wait(), timeout=1)
+        await asyncio.sleep(0)
+        assert not finished.is_set()
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        assert order == ["slow", "nested"]
 
 
 @pytest.mark.asyncio
