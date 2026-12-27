@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import types
 import warnings
@@ -105,9 +106,15 @@ async def request_model(
     method: str,
     params: BaseModel,
     response_model: type[ModelT],
+    *,
+    _sent: asyncio.Event | None = None,
 ) -> ModelT:
     """Send a request with serialized params and validate the response."""
-    response = await conn.send_request(method, serialize_params(params))
+    params_json = serialize_params(params)
+    if _sent is None:
+        response = await conn.send_request(method, params_json)
+    else:
+        response = await conn.send_request(method, params_json, _sent=_sent)
     return validate_model(response, response_model)
 
 

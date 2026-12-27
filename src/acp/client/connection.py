@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Any, Literal, cast, final
 
@@ -83,6 +85,41 @@ __all__ = ["ClientSideConnection"]
 _CLIENT_CONNECTION_ERROR = "ClientSideConnection requires asyncio StreamWriter/StreamReader"
 
 
+class _PromptStream:
+    """Buffer updates without blocking dispatch of replies and permission requests."""
+
+    def __init__(self, max_pending: int) -> None:
+        if not isinstance(max_pending, int) or isinstance(max_pending, bool) or max_pending < 1:
+            raise ValueError("max_pending must be positive")
+        # Reserve a slot for the terminal marker, even when the consumer falls behind.
+        self.queue: asyncio.Queue[SessionNotification | None] = asyncio.Queue(max_pending + 1)
+        self.ready = asyncio.Event()
+        self.overflow = False
+        self.closed = False
+
+    def publish(self, notification: SessionNotification) -> None:
+        if self.closed:
+            return
+        if self.queue.qsize() == self.queue.maxsize - 1:
+            self.overflow = True
+            self.finish()
+            return
+        self.queue.put_nowait(notification.model_copy(deep=True))
+
+    def finish(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.ready.set()  # A failed send must also unblock the context manager.
+            self.queue.put_nowait(None)
+
+    async def events(self, task: asyncio.Task[PromptResponse]) -> AsyncIterator[SessionNotification | PromptResponse]:
+        while (update := await self.queue.get()) is not None:
+            yield update
+        if self.overflow:
+            raise BufferError("Prompt stream consumer fell behind; increase max_pending")
+        yield await task
+
+
 class _SessionUpdateTracker:
     """Client proxy that tracks in-flight session updates."""
 
@@ -92,11 +129,15 @@ class _SessionUpdateTracker:
             client, "session_update", stub=Client.session_update
         )
         self._pending: dict[str, set[asyncio.Future[None]]] = {}
+        self.streams: dict[str, _PromptStream] = {}
+        self.prompts: Counter[str] = Counter()
         self._current_update: ContextVar[asyncio.Future[None] | None] = ContextVar(
             "acp_current_session_update", default=None
         )
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+        if stream := self.streams.get(session_id):
+            stream.publish(SessionNotification(session_id=session_id, update=update, field_meta=kwargs or None))
         if self._session_update is None:
             return
         completed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -300,18 +341,57 @@ class ClientSideConnection:
         ],
         **kwargs: Any,
     ) -> PromptResponse:
+        if session_id in self._session_updates.streams:
+            raise RuntimeError("A prompt stream already owns this session")
+        request = PromptRequest(prompt=prompt, session_id=session_id, field_meta=kwargs or None)
+        self._session_updates.prompts[session_id] += 1
+        try:
+            return await self._send_prompt(request)
+        finally:
+            self._session_updates.prompts[session_id] -= 1
+            if not self._session_updates.prompts[session_id]:
+                del self._session_updates.prompts[session_id]
+
+    async def _send_prompt(self, request: PromptRequest, sent: asyncio.Event | None = None) -> PromptResponse:
         try:
             response = await request_model(
-                self._conn,
-                AGENT_METHODS["session_prompt"],
-                PromptRequest(prompt=prompt, session_id=session_id, field_meta=kwargs or None),
-                PromptResponse,
+                self._conn, AGENT_METHODS["session_prompt"], request, PromptResponse, _sent=sent
             )
         except Exception:
-            await self._session_updates.wait(session_id)
+            await self._session_updates.wait(request.session_id)
             raise
-        await self._session_updates.wait(session_id)
+        await self._session_updates.wait(request.session_id)
         return response
+
+    @asynccontextmanager
+    async def prompt_stream(
+        self, request: PromptRequest, *, max_pending: int = 256
+    ) -> AsyncGenerator[AsyncIterator[SessionNotification | PromptResponse], None]:
+        """Yield a v1 session's updates followed by its prompt response.
+
+        Use one reader, inside the async context. Exiting early cancels the
+        outstanding RPC. To collect the agent's cancellation response instead,
+        call cancel(session_id) and continue reading.
+        """
+        session_id = request.session_id
+        tracker = self._session_updates
+        if session_id in tracker.streams or tracker.prompts[session_id]:
+            raise RuntimeError("A prompt is already active for this session")
+        stream = _PromptStream(max_pending)
+        tracker.streams[session_id] = stream
+        try:
+            task = asyncio.create_task(self._send_prompt(request, stream.ready), name="acp.prompt_stream")
+            task.add_done_callback(lambda _: stream.finish())
+            events = stream.events(task)
+            try:
+                await stream.ready.wait()
+                yield events
+            finally:
+                stream.finish()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            del tracker.streams[session_id]
 
     @param_model(ForkSessionRequest)
     async def fork_session(

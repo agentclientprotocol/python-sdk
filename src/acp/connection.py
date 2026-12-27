@@ -137,7 +137,9 @@ class Connection:
         """Register a callback that receives every raw JSON-RPC message."""
         self._observers.append(observer)
 
-    async def send_request(self, method: str, params: JsonValue | None = None) -> Any:
+    async def send_request(
+        self, method: str, params: JsonValue | None = None, *, _sent: asyncio.Event | None = None
+    ) -> Any:
         self._raise_if_unavailable()
         request_id = self._next_request_id
         self._next_request_id += 1
@@ -147,6 +149,8 @@ class Connection:
         try:
             await self._transport.send(payload)
             self._notify_observers(StreamDirection.OUTGOING, payload)
+            if _sent is not None:
+                _sent.set()
             return await future
         except BaseException as exc:
             still_pending = self._pending.pop(request_id, None) is not None
