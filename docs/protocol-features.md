@@ -26,8 +26,6 @@ await client.session_update("parent", SessionUpdateSubagentUpdate(session_id="ch
 
 On receipt, check `"title" in update.model_fields_set` before applying `update.title`. Both an omitted title and a cleared title read as `None`.
 
-For `elicitation/create`, `Client.create_elicitation` receives the validated `message` and typed `mode` even when `_meta` contains keys with those names. Other metadata entries pass through as keyword arguments.
-
 ## Session notices
 
 When a client advertises `ClientCapabilities(session=ClientSessionCapabilities(notices=NoticeCapabilities()))`, agents can send live advisory notices outside session history:
