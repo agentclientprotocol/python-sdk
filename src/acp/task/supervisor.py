@@ -42,6 +42,10 @@ class TaskSupervisor:
         on_error: ErrorHandler | None = None,
     ) -> asyncio.Task[Any]:
         if self._closed:
+            # A coroutine intended for this task will never be awaited. Close it
+            # without disturbing an awaitable that the caller already started.
+            if inspect.iscoroutine(coroutine) and inspect.getcoroutinestate(coroutine) == inspect.CORO_CREATED:
+                coroutine.close()
             msg = f"TaskSupervisor for {self._source} already closed"
             raise RuntimeError(msg)
         task = asyncio.create_task(coroutine if inspect.iscoroutine(coroutine) else _await_result(coroutine), name=name)
