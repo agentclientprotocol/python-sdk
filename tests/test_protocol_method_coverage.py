@@ -4,7 +4,7 @@ import asyncio
 import inspect
 from datetime import datetime, timezone
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -153,6 +153,99 @@ async def test_unimplemented_requests_report_method_not_found(wire_method):
     ):
         with pytest.raises(RequestError, check=lambda error: error.code == -32601):
             await asyncio.wait_for(peer.send_request(wire_method, {}), timeout=1)
+
+
+class PartialAgent(Agent):
+    """Inherits every method from the protocol."""
+
+
+class PartialClient(Client):
+    """Inherits every method from the protocol."""
+
+
+@pytest.mark.asyncio
+async def test_inherited_request_stubs_and_optional_terminals():
+    agent_transport, client_transport = memory_transport_pair()
+    async with (
+        AgentSideConnection(PartialAgent(), agent_transport) as agent_side,
+        connect_to_agent(PartialClient(), client_transport) as client_side,
+    ):
+        for call in (
+            agent_side.write_text_file(session_id="s", path="/f", content="x"),
+            agent_side.ext_method("custom", {}),
+            client_side.new_session(cwd="/w"),
+            client_side.load_session(cwd="/w", session_id="s"),
+            client_side.authenticate(method_id="m"),
+            client_side.ext_method("custom", {}),
+        ):
+            with pytest.raises(RequestError, check=lambda error: error.code == -32601):
+                await asyncio.wait_for(call, timeout=1)
+
+        assert await asyncio.wait_for(agent_side.kill_terminal(session_id="s", terminal_id="t"), timeout=1) == (
+            schema.KillTerminalResponse()
+        )
+        assert await asyncio.wait_for(agent_side.release_terminal(session_id="s", terminal_id="t"), timeout=1) == (
+            schema.ReleaseTerminalResponse()
+        )
+
+
+@pytest.mark.asyncio
+async def test_inherited_stubs_do_not_shadow_legacy_handlers():
+    received: list[str] = []
+    update_seen = asyncio.Event()
+
+    class LegacyAgent(Agent):
+        async def newSession(self, params):
+            return schema.NewSessionResponse(session_id=params.cwd)
+
+    class LegacyClient(Client):
+        async def sessionUpdate(self, params):
+            received.append(params.session_id)
+            update_seen.set()
+
+    agent_transport, client_transport = memory_transport_pair()
+    async with (
+        AgentSideConnection(LegacyAgent(), agent_transport) as agent_side,
+        connect_to_agent(LegacyClient(), client_transport) as client_side,
+    ):
+        with pytest.warns(DeprecationWarning):
+            response = await asyncio.wait_for(client_side.new_session(cwd="/w"), timeout=1)
+            await agent_side.session_update(
+                session_id=response.session_id,
+                update=schema.AgentMessageChunk(content=schema.TextContentBlock(text="hi")),
+            )
+            await asyncio.wait_for(update_seen.wait(), timeout=1)
+    assert response.session_id == "/w"
+    assert received == ["/w"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("agent_cls", "client_cls"), [(PartialAgent, PartialClient), (object, object)])
+async def test_unhandled_notifications_are_ignored(agent_cls, client_cls, caplog):
+    agent_transport, client_transport = memory_transport_pair()
+    async with (
+        AgentSideConnection(cast(Agent, agent_cls()), agent_transport) as agent_side,
+        connect_to_agent(cast(Client, client_cls()), client_transport) as client_side,
+    ):
+        with (
+            patch.object(Agent, "ext_notification", autospec=True) as agent_ext_stub,
+            patch.object(Client, "ext_notification", autospec=True) as client_ext_stub,
+        ):
+            # Missing required sessionId proves cancel is skipped before validation.
+            await client_side._conn.send_notification("session/cancel", {"bad": 1})
+            await client_side.ext_notification("vendor/event", {"ok": True})
+            await agent_side.session_update(
+                session_id="s",
+                update=schema.AgentMessageChunk(content=schema.TextContentBlock(text="hi")),
+            )
+            await agent_side.ext_notification("vendor/event", {"ok": True})
+            with pytest.raises(RequestError, check=lambda error: error.code == -32601):
+                await asyncio.wait_for(client_side.authenticate(method_id="m"), timeout=1)
+            with pytest.raises(RequestError, check=lambda error: error.code == -32601):
+                await asyncio.wait_for(agent_side.ext_method("vendor/ping", {}), timeout=1)
+            agent_ext_stub.assert_not_called()
+            client_ext_stub.assert_not_called()
+    assert not caplog.records
 
 
 @pytest.mark.asyncio
