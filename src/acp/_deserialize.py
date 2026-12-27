@@ -89,6 +89,11 @@ def empty_list_on_null(value: Any, _info: Any = None) -> Any:
     return [] if value is None else value
 
 
+def empty_list_on_wire_null(value: Any, info: ValidationInfo) -> Any:
+    """Treat explicit null as an empty required array only on the wire."""
+    return [] if value is None and is_wire_validation(info) else value
+
+
 def skip_invalid_items(value: Any, handler: Callable[[Any], Any], info: ValidationInfo | None = None) -> Any:
     """Drop array items that fail validation in wire mode instead of failing the whole array.
 
