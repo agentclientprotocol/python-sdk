@@ -490,6 +490,16 @@ def test_beta8_usage_update_patch_and_cumulative_usage() -> None:
         "update": {"sessionUpdate": "usage_update", "used": None},
     }
 
+    explicit_clears = schema.UsageUpdate(used=None, cumulative_usage=None)
+    assert explicit_clears.model_dump(mode="json", by_alias=True, exclude_unset=True) == {
+        "sessionUpdate": "usage_update",
+        "used": None,
+        "cumulativeUsage": None,
+    }
+    assert explicit_clears.model_dump(mode="json", by_alias=True, exclude_none=True) == {
+        "sessionUpdate": "usage_update",
+    }
+
     with pytest.raises(ValidationError):
         UpdateSessionNotification.model_validate({
             "sessionId": "s",
