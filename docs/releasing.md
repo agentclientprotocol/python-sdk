@@ -9,7 +9,7 @@ Releases track pinned upstream ACP schema tags (`schema/VERSION` for v1 and `sch
    ACP_SCHEMA_VERSION=schema-v1.39.1 make gen-all
    ACP_SCHEMA_VERSION=schema-v2.0.0-beta.9 make gen-v2
    ```
-2. Bump the version in `pyproject.toml` (PEP 440, e.g. `1.0.0rc3` or `1.0.0`) and refresh `uv.lock` when dependencies change.
+2. Refresh `uv.lock` when dependencies change (the release workflow injects the package version from the GitHub Release tag automatically).
 3. Run the verification gates:
    ```bash
    make gen-check && make check && make test && make docs-test

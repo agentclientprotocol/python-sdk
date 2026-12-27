@@ -1,6 +1,6 @@
 # Migrating to ACP Python SDK 1.x
 
-Key breaking changes when upgrading from `0.12.x` to `1.0.0` and from `1.0.x` to `1.1.0`.
+Key breaking and behavioral changes when upgrading across `1.x` releases (`0.12.x` → `1.0.0` → `1.1.0` → `1.2.0`).
 
 ## 0.12.x to 1.0.0
 
@@ -65,6 +65,44 @@ See [Stateless MCP-over-ACP](protocol-features.md#stateless-mcp-over-acp) for th
 
 - Passing an invalid local Pydantic model instance inside a list field now raises `ValidationError` instead of being silently dropped.
 - A malformed entry in `session/new`'s `mcpServers` list now raises `ValidationError` instead of being skipped.
+
+## 1.1.x to 1.2.0
+
+### 1. Pass `WIRE_VALIDATION_CONTEXT` when parsing wire payloads manually
+
+Lenient wire fallback (`x-deserialize-default-on-error`) is now opt-in instead of running on every model construction. SDK transports and RPC handlers pass the wire context automatically, while direct `Model(...)` and `model_validate(...)` calls raise `ValidationError` on invalid input.
+
+If your code deserializes untrusted ACP wire payloads directly, pass `context=WIRE_VALIDATION_CONTEXT`:
+
+```python
+from acp import WIRE_VALIDATION_CONTEXT
+from acp.schema import SessionNotification
+
+notification = SessionNotification.model_validate(payload, context=WIRE_VALIDATION_CONTEXT)
+```
+
+### 2. Replace removed unstable `usage` fields
+
+Upstream `schema-v1.39.1` and `schema-v2.0.0-beta.9` removed `PromptResponse.usage` (v1) and `IdleSessionStateUpdate.usage` (v2) in favor of `SessionUpdateTokenUsage` (v1) and `TokenUsageUpdate` (v2). Because Pydantic ignores extra fields by default, passing `usage=...` no longer populates `.usage` and raises `AttributeError` when accessed later.
+
+### 3. Opt in to piped `stderr` when spawning stdio subprocesses
+
+`spawn_agent_process`, `spawn_client_process`, and `spawn_stdio_transport` now inherit the parent's `stderr` by default instead of opening an unread pipe that can deadlock noisy child processes. Callers that read `proc.stderr` must request a pipe explicitly:
+
+```python
+async with spawn_agent_process(
+    client,
+    command,
+    *args,
+    transport_kwargs={"stderr": asyncio.subprocess.PIPE},
+) as (conn, proc):
+    ...
+```
+
+### 4. Protocol edge-case alignments
+
+- Unimplemented request stubs inherited from `acp.Agent` or `acp.Client` now return JSON-RPC method-not-found (`-32601`) rather than silently succeeding or raising locally (except `terminal/*`, which still returns an empty result).
+- Explicit `None` fields on v1 session update patches are now preserved on the wire to clear values; see [Session update patches](protocol-features.md#session-update-patches).
 
 ## Verify after upgrading
 
