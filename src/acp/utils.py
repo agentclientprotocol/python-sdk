@@ -66,7 +66,7 @@ def model_to_kwargs(model_obj: BaseModel, request_type: Any) -> dict[str, Any]:
 
 def serialize_params(params: BaseModel) -> dict[str, Any]:
     """Return a JSON-serializable representation used for RPC calls."""
-    return params.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_defaults=True)
+    return params.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True)
 
 
 def normalize_result(payload: Any) -> dict[str, Any]:

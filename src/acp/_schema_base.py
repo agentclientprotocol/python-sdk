@@ -26,13 +26,11 @@ class BaseModel(pydantic.BaseModel):
     _shared_preserved_null_fields: ClassVar[dict[str, tuple[str, ...]]] = {
         "McpResultResponse": ("result",),
         "McpError": ("data",),
-        "SessionInfoUpdate": ("title", "updated_at"),
-        "SessionInfoUpdateBase": ("title", "updated_at"),
-        "UsageUpdate": ("cumulative_usage",),
-        "UsageUpdateBase": ("cumulative_usage",),
     }
     _preserved_null_fields: ClassVar[dict[str, tuple[str, ...]]] = {
         **_shared_preserved_null_fields,
+        **dict.fromkeys(("SessionInfoUpdate", "SessionInfoUpdateBase"), ("title", "updated_at")),
+        **dict.fromkeys(("UsageUpdate", "UsageUpdateBase"), ("cumulative_usage",)),
         **dict.fromkeys(
             ("SubagentUpdate", "SessionUpdateSubagentUpdate"),
             ("title", "description", "capabilities", "state", "cwd", "additional_directories", "field_meta"),

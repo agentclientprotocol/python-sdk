@@ -518,6 +518,34 @@ async def test_create_form_elicitation_roundtrip(connect, client):
 
 
 @pytest.mark.asyncio
+async def test_create_form_elicitation_preserves_explicit_schema_defaults() -> None:
+    transport, peer = memory_transport_pair()
+
+    async def handle_peer() -> dict[str, Any]:
+        request = await asyncio.wait_for(peer.receive(), timeout=1)
+        assert request is not None
+        await peer.send({"jsonrpc": "2.0", "id": request["id"], "result": {"action": "decline"}})
+        return request
+
+    class MinimalAgent(Agent):
+        pass
+
+    peer_task = asyncio.create_task(handle_peer())
+    async with AgentSideConnection(MinimalAgent(), transport, use_unstable_protocol=True) as agent_conn:
+        response = await agent_conn.create_elicitation(
+            message="Confirm action",
+            mode=ElicitationFormSessionMode(
+                session_id="sess",
+                requested_schema=ElicitationSchema(type="object", properties={}),
+            ),
+        )
+    sent = await peer_task
+
+    assert isinstance(response, DeclineElicitationResponse)
+    assert sent["params"]["requestedSchema"] == {"type": "object", "properties": {}}
+
+
+@pytest.mark.asyncio
 async def test_create_url_elicitation_and_complete_roundtrip(connect, client):
     agent_conn, _ = connect(use_unstable_protocol=True)
 
