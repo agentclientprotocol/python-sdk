@@ -6,8 +6,10 @@ body:
   - type: markdown
     attributes:
       value: >
-        Thanks for filing a detailed bug. Fill out every section so we can
-        reproduce the issue quickly and keep the SDK solid.
+        Thanks for filing a detailed bug grounded in real usage, ACP spec/TCK
+        requirements, or peer SDK alignment. Please avoid filing speculative
+        issues from automated code scanning—reports without a clear real-world
+        use case may be closed without feedback (see CONTRIBUTING.md).
 
   - type: textarea
     id: summary
