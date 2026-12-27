@@ -78,6 +78,10 @@ from .schema import (
     PermissionOption,
     PromptRequest,
     PromptResponse,
+    QuotaPool,
+    QuotaStatusRequest,
+    QuotaStatusResponse,
+    QuotaStatusUpdateNotification,
     ReadTextFileRequest,
     ReadTextFileResponse,
     ReleaseTerminalRequest,
@@ -101,6 +105,7 @@ from .schema import (
     SessionUpdateSessionMessage,
     SessionUpdateSessionMessageChunk,
     SessionUpdateSubagentUpdate,
+    SessionUpdateTokenUsage,
     SetProviderRequest,
     SetProviderResponse,
     SetSessionConfigOptionBooleanRequest,
@@ -177,6 +182,7 @@ class Client(Protocol):
         | SessionUpdateCompactionSummaryChunk
         | SessionUpdatePromptSuggestionsUpdate
         | SessionUpdateCursorUpdate
+        | SessionUpdateTokenUsage
         | SessionUpdateSubagentUpdate
         | SessionUpdateSessionMessage
         | SessionUpdateSessionMessageChunk,
@@ -258,9 +264,7 @@ class Client(Protocol):
     )
     async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None: ...
 
-    @param_model(
-        AuthStatusUpdateNotification, method=CLIENT_METHODS["auth_status_update"], kind="notification", unstable=True
-    )
+    @param_model(AuthStatusUpdateNotification, method=CLIENT_METHODS["auth_status_update"], kind="notification")
     async def auth_status_update(
         self,
         state: Literal["authenticated"]
@@ -271,6 +275,14 @@ class Client(Protocol):
         accounts: list[AuthAccount] | None = None,
         **kwargs: Any,
     ) -> None: ...
+
+    @param_model(
+        QuotaStatusUpdateNotification,
+        method=CLIENT_METHODS["quota_status_update"],
+        kind="notification",
+        unstable=True,
+    )
+    async def quota_status_update(self, pools: list[QuotaPool], **kwargs: Any) -> None: ...
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]: ...
 
@@ -296,16 +308,19 @@ class Agent(Protocol):
     @param_model(SessionStatusRequest, method=AGENT_METHODS["session_status"], unstable=True)
     async def session_status(self, session_id: str, **kwargs: Any) -> SessionStatusResponse: ...
 
-    @param_model(SessionOptionsRequest, method=AGENT_METHODS["session_options"], unstable=True)
+    @param_model(SessionOptionsRequest, method=AGENT_METHODS["session_options"])
     async def session_options(
         self, cwd: str, additional_directories: list[str] | None = None, session_id: str | None = None, **kwargs: Any
     ) -> SessionOptionsResponse: ...
 
-    @param_model(SetSessionTitleRequest, method=AGENT_METHODS["session_set_title"], unstable=True)
+    @param_model(SetSessionTitleRequest, method=AGENT_METHODS["session_set_title"])
     async def set_session_title(self, session_id: str, title: str, **kwargs: Any) -> SetSessionTitleResponse: ...
 
-    @param_model(AuthStatusRequest, method=AGENT_METHODS["auth_status"], unstable=True)
+    @param_model(AuthStatusRequest, method=AGENT_METHODS["auth_status"])
     async def auth_status(self, **kwargs: Any) -> AuthStatusResponse: ...
+
+    @param_model(QuotaStatusRequest, method=AGENT_METHODS["quota_status"], unstable=True)
+    async def quota_status(self, **kwargs: Any) -> QuotaStatusResponse: ...
 
     @param_model(ListProvidersRequest, method=AGENT_METHODS["providers_list"], unstable=True)
     async def list_providers(self, **kwargs: Any) -> ListProvidersResponse: ...

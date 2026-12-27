@@ -7,6 +7,7 @@ import pytest
 import pytest_asyncio
 from pydantic import TypeAdapter, ValidationError
 
+from acp import WIRE_VALIDATION_CONTEXT
 from acp import schema as v1_schema
 from acp._transport import memory_transport_pair
 from acp.agent.connection import AgentSideConnection
@@ -27,12 +28,15 @@ def schema(request):
     "result", [None, False, 0, "text", [None], {"resultType": "input_required", "requestState": {"opaque": None}}]
 )
 def test_result_carrier_preserves_opaque_json_and_prefers_result(schema, result):
-    carrier = TypeAdapter(schema.MessageMcpResponse).validate_python({
-        "result": result,
-        "error": {"code": -32000, "message": "ignored"},
-        "unknown": True,
-        "_meta": "invalid",
-    })
+    carrier = TypeAdapter(schema.MessageMcpResponse).validate_python(
+        {
+            "result": result,
+            "error": {"code": -32000, "message": "ignored"},
+            "unknown": True,
+            "_meta": "invalid",
+        },
+        context=WIRE_VALIDATION_CONTEXT,
+    )
     assert isinstance(carrier, schema.McpResultResponse)
     assert carrier.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True) == {"result": result}
 
@@ -176,11 +180,11 @@ async def test_request_metadata_notifications_and_error_domains(peers, schema):
         "params": {"progressToken": "p", "progress": 1},
         "trace": "notification",
     }
-    client.outcome = RequestError(-33001, "server unavailable")
+    client.outcome = RequestError(-32002, "server unavailable")
     with pytest.raises(RequestError) as error:
         await a.mcp_message(server_id="s", request_id="next", method="tools/list")
     assert isinstance(error.value, RequestError)
-    assert error.value.code == -33001
+    assert error.value.code == -32002
 
 
 @pytest.mark.asyncio
@@ -204,7 +208,7 @@ async def test_invalid_outgoing_outcomes_are_binding_failures(peers, outcome):
     with pytest.raises(RequestError) as error:
         await a.mcp_message(server_id="s", request_id="r", method="tools/call")
     assert isinstance(error.value, RequestError)
-    assert error.value.code == -33002
+    assert error.value.code == -32603
 
 
 @pytest.mark.asyncio

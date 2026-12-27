@@ -1,0 +1,15 @@
+{
+  "pools": [
+    {
+      "poolId": "plan",
+      "state": "exhausted",
+      "meters": [
+        {
+          "meterId": "5h",
+          "usedPercent": 100.0,
+          "status": "exceeded"
+        }
+      ]
+    }
+  ]
+}

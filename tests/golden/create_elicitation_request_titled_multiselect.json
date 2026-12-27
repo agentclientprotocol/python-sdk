@@ -1,0 +1,30 @@
+{
+  "sessionId": "session-1",
+  "mode": "form",
+  "message": "Pick areas",
+  "requestedSchema": {
+    "type": "object",
+    "properties": {
+      "areas": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "anyOf": [
+            {
+              "const": "api",
+              "title": "API",
+              "description": "Server routes"
+            },
+            {
+              "const": "ui",
+              "title": "Interface"
+            }
+          ]
+        }
+      }
+    },
+    "required": [
+      "areas"
+    ]
+  }
+}

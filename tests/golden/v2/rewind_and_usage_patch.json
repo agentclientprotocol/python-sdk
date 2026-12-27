@@ -1,0 +1,99 @@
+[
+  {
+    "model": "QuotaStatusResponse",
+    "payload": {
+      "pools": [
+        {
+          "poolId": "plan",
+          "label": "Plan usage",
+          "url": "https://example.com/usage",
+          "state": "available",
+          "meters": [
+            {
+              "meterId": "5h",
+              "usedPercent": 25.0,
+              "resetsAt": "2026-12-22T18:00:00Z",
+              "status": "ok"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "cursor_update",
+        "cursorId": "cur-1",
+        "capabilities": {
+          "rewind": {}
+        }
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 1000,
+        "size": 200000,
+        "cumulativeUsage": {
+          "totalTokens": 1000,
+          "models": [
+            {
+              "model": "gpt-5",
+              "usage": {
+                "totalTokens": 1000
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "token_usage",
+        "model": "gpt-5",
+        "usage": {
+          "totalTokens": 1000
+        }
+      }
+    }
+  },
+  {
+    "model": "RewindSessionRequest",
+    "payload": {
+      "sessionId": "sess-1",
+      "cursorId": "cur-1"
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "session_rewound",
+        "cursorId": "cur-1"
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": null,
+        "cumulativeUsage": null
+      }
+    }
+  }
+]

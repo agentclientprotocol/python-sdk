@@ -1,5 +1,5 @@
 # Generated from schema/meta.json. Do not edit by hand.
-# Schema ref: refs/tags/schema-v1.35.0
+# Schema ref: refs/tags/schema-v1.39.1
 AGENT_METHODS = {
     "initialize": "initialize",
     "authenticate": "authenticate",
@@ -25,6 +25,7 @@ AGENT_METHODS = {
     "session_close": "session/close",
     "logout": "logout",
     "auth_status": "auth/status",
+    "quota_status": "quota/status",
 }
 CLIENT_METHODS = {
     "session_request_permission": "session/request_permission",
@@ -40,6 +41,7 @@ CLIENT_METHODS = {
     "elicitation_create": "elicitation/create",
     "elicitation_complete": "elicitation/complete",
     "auth_status_update": "auth/status_update",
+    "quota_status_update": "quota/status_update",
 }
 PROTOCOL_METHODS = {"cancel_request": "$/cancel_request"}
 PROTOCOL_VERSION = 1

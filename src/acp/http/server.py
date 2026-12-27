@@ -172,8 +172,9 @@ class OutboundStream:
 
 
 class _SseResponse(StreamingResponse):
-    def __init__(self, stream: OutboundStream) -> None:
+    def __init__(self, stream: OutboundStream, *, on_close: Callable[[], None] | None = None) -> None:
         self._stream = stream
+        self._on_close = on_close
         self._frames = stream._sse_frames()
         super().__init__(self._frames, media_type=CONTENT_TYPE_SSE, headers={"Cache-Control": "no-cache"})
 
@@ -189,8 +190,12 @@ class _SseResponse(StreamingResponse):
             if not acquired:
                 await JSONResponse({"error": "SSE stream already has a reader"}, status_code=409)(scope, receive, send)
                 return
-            async with contextlib.aclosing(self._frames):
-                await self._stream_until_disconnect(receive, send)
+            try:
+                async with contextlib.aclosing(self._frames):
+                    await self._stream_until_disconnect(receive, send)
+            finally:
+                if self._on_close is not None:
+                    self._on_close()
 
     async def _stream_until_disconnect(self, receive: Receive, send: Send) -> None:
         # Listen even on ASGI 2.4+, where Starlette only notices disconnects on send.
@@ -227,6 +232,23 @@ class _HttpTransport:
         # Pending session/load and session/resume requests, keyed by request id.
         self._pending_loads: dict[str, str] = {}
         self._provisional_sessions: set[str] = set()
+        self._unconfirmed_get_sessions: set[str] = set()
+
+    def get_or_create_session_stream(self, session_id: str) -> OutboundStream:
+        stream = self.session_streams.get(session_id)
+        if stream is not None:
+            return stream
+        stream = OutboundStream()
+        self.session_streams[session_id] = stream
+        self._unconfirmed_get_sessions.add(session_id)
+        return stream
+
+    def release_unconfirmed_stream(self, session_id: str) -> None:
+        if session_id in self._unconfirmed_get_sessions and session_id not in self._pending_loads.values():
+            self._unconfirmed_get_sessions.discard(session_id)
+            stream = self.session_streams.pop(session_id, None)
+            if stream is not None:
+                stream.close()
 
     async def receive(self) -> dict[str, Any] | None:
         return await self._incoming.get()
@@ -245,6 +267,8 @@ class _HttpTransport:
         # reload. This preserves replay order and never waits for a session GET.
         if session_id in self._pending_loads.values():
             session_id = None
+        if session_id is not None and not is_response_message(message):
+            self._unconfirmed_get_sessions.discard(session_id)
         stream = (
             self.session_streams.get(session_id, self.connection_stream)
             if session_id is not None
@@ -257,17 +281,24 @@ class _HttpTransport:
         if loaded is not None:
             if "result" in message:
                 self._provisional_sessions.discard(loaded)
+                self._unconfirmed_get_sessions.discard(loaded)
             elif loaded in self._provisional_sessions and loaded not in self._pending_loads.values():
                 self._provisional_sessions.remove(loaded)
-                self.session_streams.pop(loaded).close()
+                self._unconfirmed_get_sessions.discard(loaded)
+                stream = self.session_streams.pop(loaded, None)
+                if stream is not None:
+                    stream.close()
             return None
         session_id = self._pending_routes.pop(key, None)
         established = session_id_from_result(message.get("result"))
         if established is not None:
             self.session_streams.setdefault(established, OutboundStream())
             self._provisional_sessions.discard(established)
+            self._unconfirmed_get_sessions.discard(established)
             # The client must learn the session ID before opening its stream.
             return None
+        if session_id is not None and "result" in message:
+            self._unconfirmed_get_sessions.discard(session_id)
         return session_id
 
     async def deliver_to_agent(self, message: dict[str, Any]) -> None:
@@ -297,6 +328,7 @@ class _HttpTransport:
         self._pending_routes.clear()
         self._pending_loads.clear()
         self._provisional_sessions.clear()
+        self._unconfirmed_get_sessions.clear()
         self.connection_stream.close()
         for stream in self.session_streams.values():
             stream.close()
@@ -305,13 +337,24 @@ class _HttpTransport:
 class AcpServer:
     """Manage ACP HTTP connections and return Starlette responses.
 
+    Open SSE session streams (including streams pre-opened before ``session/load``
+    or ``session/resume`` completes) are backed by active HTTP requests and
+    released immediately when the client disconnects. Limit concurrent open HTTP
+    requests in the embedding ASGI server or reverse proxy.
+
     Args:
         agent_factory: Called once per connection with the bound
             ``AgentSideConnection`` to produce a per-connection ``Agent``.
     """
 
-    def __init__(self, agent_factory: AgentFactory | AgentProtocolRouter) -> None:
+    def __init__(
+        self,
+        agent_factory: AgentFactory | AgentProtocolRouter,
+        *,
+        use_unstable_protocol: bool = False,
+    ) -> None:
         self.agent_factory = agent_factory
+        self._use_unstable_protocol = use_unstable_protocol
         self._connections: dict[str, tuple[AgentSideConnection | AgentProtocolConnection, _HttpTransport]] = {}
 
     def _connect(self, transport: _HttpTransport) -> AgentSideConnection | AgentProtocolConnection:
@@ -320,7 +363,11 @@ class AcpServer:
 
         if isinstance(self.agent_factory, AgentProtocolRouter):
             return self.agent_factory.connect(transport)
-        return AgentSideConnection(self.agent_factory, transport)
+        return AgentSideConnection(
+            self.agent_factory,
+            transport,
+            use_unstable_protocol=self._use_unstable_protocol,
+        )
 
     # -- POST ---------------------------------------------------------------
 
@@ -352,11 +399,11 @@ class AcpServer:
         _, transport = connection
 
         method = message.get("method")
+        params_session_id = session_id_from_params(message.get("params"))
+        if session_id is not None and params_session_id is not None and session_id != params_session_id:
+            return JSONResponse({"error": "Mismatched session id header"}, status_code=400)
         if method_requires_session_header(method) and session_id is None:
             return JSONResponse({"error": "Missing session id header"}, status_code=400)
-        if session_id is not None and session_id not in transport.session_streams:
-            # A session-scoped POST references an unknown session.
-            return JSONResponse({"error": "Unknown session id"}, status_code=404)
 
         await transport.deliver_to_agent(message)
         return Response(status_code=202)
@@ -388,15 +435,14 @@ class AcpServer:
 
     def validate_stream(self, *, connection_id: str | None, session_id: str | None) -> Response | None:
         """Validate the connection and session IDs. Returns an error response, or None if OK."""
-        stream = self._resolve_stream(connection_id=connection_id, session_id=session_id)
-        return stream if isinstance(stream, Response) else None
+        if connection_id is None:
+            return JSONResponse({"error": "Missing connection id"}, status_code=400)
+        if connection_id not in self._connections:
+            return JSONResponse({"error": "Unknown connection id"}, status_code=404)
+        return None
 
     def handle_get(self, *, connection_id: str | None, session_id: str | None) -> Response:
         """Build the ASGI response for a connection- or session-scoped SSE request."""
-        stream = self._resolve_stream(connection_id=connection_id, session_id=session_id)
-        return stream if isinstance(stream, Response) else _SseResponse(stream)
-
-    def _resolve_stream(self, *, connection_id: str | None, session_id: str | None) -> OutboundStream | Response:
         if connection_id is None:
             return JSONResponse({"error": "Missing connection id"}, status_code=400)
         connection = self._connections.get(connection_id)
@@ -404,11 +450,9 @@ class AcpServer:
             return JSONResponse({"error": "Unknown connection id"}, status_code=404)
         _, transport = connection
         if session_id is None:
-            return transport.connection_stream
-        stream = transport.session_streams.get(session_id)
-        if stream is None:
-            return JSONResponse({"error": "Unknown session id"}, status_code=404)
-        return stream
+            return _SseResponse(transport.connection_stream)
+        stream = transport.get_or_create_session_stream(session_id)
+        return _SseResponse(stream, on_close=lambda: transport.release_unconfirmed_stream(session_id))
 
     async def open_stream(
         self,
@@ -428,13 +472,20 @@ class AcpServer:
         if connection is None:
             return
         _, transport = connection
-        stream = transport.session_streams[session_id] if session_id is not None else transport.connection_stream
+        if session_id is not None:
+            stream = transport.get_or_create_session_stream(session_id)
+        else:
+            stream = transport.connection_stream
         with stream._reader_lease() as acquired:
             if not acquired:
                 raise RuntimeError("SSE stream already has a reader")
-            async with contextlib.aclosing(stream._sse_frames()) as frames:
-                async for frame in frames:
-                    yield frame
+            try:
+                async with contextlib.aclosing(stream._sse_frames()) as frames:
+                    async for frame in frames:
+                        yield frame
+            finally:
+                if session_id is not None:
+                    transport.release_unconfirmed_stream(session_id)
 
     # -- DELETE -------------------------------------------------------------
 

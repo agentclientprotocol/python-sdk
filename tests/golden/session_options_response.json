@@ -1,0 +1,21 @@
+{
+  "configOptions": [
+    {
+      "id": "speed",
+      "name": "Speed",
+      "category": "speed",
+      "type": "select",
+      "currentValue": "fast",
+      "options": [
+        {
+          "value": "standard",
+          "name": "Standard"
+        },
+        {
+          "value": "fast",
+          "name": "Fast"
+        }
+      ]
+    }
+  ]
+}

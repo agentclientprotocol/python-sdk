@@ -144,6 +144,8 @@ for variant_names in (
             "SessionReplayComplete",
             "SessionPromptSuggestionsUpdate",
             "SessionCursorUpdate",
+            "SessionRewoundUpdate",
+            "TokenUsageUpdate",
             "SessionSubagentUpdate",
             "SessionMessageUpdate",
             "SessionMessageChunkUpdate",
@@ -183,7 +185,7 @@ MODEL_NAME_MAP.update({
     inline_model_ref("PlanUpdateContent", ("anyOf", 2), ("object", None)): "OtherPlanUpdateContent",
     inline_model_ref("ElicitationPropertySchema", ("anyOf", 5), ("object", None)): ("ElicitationOtherPropertySchema"),
     inline_model_ref("MultiSelectItems", ("anyOf", 1), ("object", None)): "OtherMultiSelectItems",
-    inline_model_ref("SessionUpdate", ("anyOf", 26), ("object", None)): "OtherSessionUpdate",
+    inline_model_ref("SessionUpdate", ("anyOf", 28), ("object", None)): "OtherSessionUpdate",
     inline_model_ref("SessionUpdate", ("anyOf", 6), ("allOf", 0), ("allOf", None)): ("RunningSessionStateUpdateBase"),
     inline_model_ref("SessionUpdate", ("anyOf", 6), ("allOf", 1), ("allOf", None)): ("IdleSessionStateUpdateBase"),
     inline_model_ref("SessionUpdate", ("anyOf", 6), ("allOf", 2), ("allOf", None)): (
@@ -336,6 +338,8 @@ SessionUpdate = (
     | SessionReplayComplete
     | SessionPromptSuggestionsUpdate
     | SessionCursorUpdate
+    | SessionRewoundUpdate
+    | TokenUsageUpdate
     | SessionSubagentUpdate
     | SessionMessageUpdate
     | SessionMessageChunkUpdate

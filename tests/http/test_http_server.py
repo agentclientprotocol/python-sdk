@@ -11,7 +11,7 @@ import pytest
 from acp.exceptions import RequestError
 from acp.http.protocol import CONNECTION_ID_HEADER
 from acp.http.server import AcpServer, _HttpTransport
-from acp.schema import NewSessionResponse, PromptResponse
+from acp.schema import ForkSessionResponse, NewSessionResponse, PromptResponse
 from tests.conftest import TestAgent
 
 CT_JSON = "application/json"
@@ -255,8 +255,23 @@ async def test_get_validation_errors() -> None:
     assert server.validate_stream(connection_id=None, session_id=None).status_code == 400  # type: ignore[union-attr]
     assert server.validate_stream(connection_id="nope", session_id=None).status_code == 404  # type: ignore[union-attr]
     conn_id = await _initialize(server)
-    assert server.validate_stream(connection_id=conn_id, session_id="ghost").status_code == 404  # type: ignore[union-attr]
     assert server.validate_stream(connection_id=conn_id, session_id=None) is None
+    # Unconfirmed session streams are permitted so clients can open a session
+    # GET before session/load or session/resume completes, and are cleaned up
+    # once the client disconnects without the session being confirmed.
+    assert server.validate_stream(connection_id=conn_id, session_id="ghost") is None
+    stream = server.open_stream(connection_id=conn_id, session_id="ghost")
+    task = asyncio.ensure_future(anext(stream))
+    try:
+        await asyncio.sleep(0.05)
+        _, transport = server._connections[conn_id]
+        assert "ghost" in transport.session_streams
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await stream.aclose()
+    _, transport = server._connections[conn_id]
+    assert "ghost" not in transport.session_streams
     await server.close()
 
 
@@ -380,7 +395,7 @@ async def test_fork_error_stays_on_connection_stream() -> None:
                 {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
                 content_type=CT_JSON,
                 connection_id=connection_id,
-                session_id=None,
+                session_id="sess-1" if method == "session/fork" else None,
             )
             assert response.status_code == 202
             frame = await asyncio.wait_for(anext(stream), timeout=1)
@@ -392,4 +407,99 @@ async def test_fork_error_stays_on_connection_stream() -> None:
                 assert reply["error"]["code"] == -32601
     finally:
         await stream.aclose()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_mismatched_session_header_returns_400() -> None:
+    server = AcpServer(_agent_factory(_Agent()))
+    conn_id = await _initialize(server)
+    try:
+        result = await server.handle_post(
+            {"jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": {"sessionId": "sess-1", "prompt": []}},
+            content_type=CT_JSON,
+            connection_id=conn_id,
+            session_id="sess-other",
+        )
+        assert result.status_code == 400
+    finally:
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_persisted_session_load_accepts_session_header_and_preopened_sse() -> None:
+    class LoadAgent(_Agent):
+        async def load_session(self, cwd: str, session_id: str, **kwargs: Any) -> dict[str, Any]:
+            await self._conn.session_update(
+                session_id=session_id,
+                update={"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "replayed"}},
+            )
+            return {}
+
+    server = AcpServer(lambda conn: LoadAgent())
+    conn_id = await _initialize(server)
+    conn_stream = server.open_stream(connection_id=conn_id, session_id=None)
+    # Match TypeScript/Rust clients that open the session SSE before POST session/load.
+    session_stream = server.open_stream(connection_id=conn_id, session_id="persisted-1")
+    session_frames: list[bytes] = []
+
+    async def collect_session() -> None:
+        async for frame in session_stream:
+            session_frames.append(frame)
+
+    session_task = asyncio.ensure_future(collect_session())
+    try:
+        await asyncio.sleep(0.05)
+        result = await server.handle_post(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/load",
+                "params": {"sessionId": "persisted-1", "cwd": "/", "mcpServers": []},
+            },
+            content_type=CT_JSON,
+            connection_id=conn_id,
+            session_id="persisted-1",
+        )
+        assert result.status_code == 202
+        frames = [
+            json.loads((await asyncio.wait_for(anext(conn_stream), timeout=1)).removeprefix(b"data: "))
+            for _ in range(2)
+        ]
+        assert any(f.get("method") == "session/update" for f in frames)
+        assert any(f.get("id") == 1 and "result" in f for f in frames)
+    finally:
+        session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+        await session_stream.aclose()
+        await conn_stream.aclose()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_server_forwards_use_unstable_protocol_flag() -> None:
+    class ForkAgent(_Agent):
+        async def fork_session(self, cwd: str, session_id: str, **kwargs: Any) -> ForkSessionResponse:
+            return ForkSessionResponse(session_id="forked-1")
+
+    server = AcpServer(lambda conn: ForkAgent(), use_unstable_protocol=True)
+    conn_id = await _initialize(server)
+    conn_stream = server.open_stream(connection_id=conn_id, session_id=None)
+    try:
+        result = await server.handle_post(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/fork",
+                "params": {"sessionId": "sess-1", "cwd": "/"},
+            },
+            content_type=CT_JSON,
+            connection_id=conn_id,
+            session_id="sess-1",
+        )
+        assert result.status_code == 202
+        reply = json.loads((await asyncio.wait_for(anext(conn_stream), timeout=1)).removeprefix(b"data: "))
+        assert reply == {"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "forked-1"}}
+    finally:
+        await conn_stream.aclose()
         await server.close()

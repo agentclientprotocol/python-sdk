@@ -1,0 +1,188 @@
+[
+  {
+    "model": "InitializeResponse",
+    "payload": {
+      "protocolVersion": 2,
+      "info": {
+        "name": "claude-agent-acp",
+        "title": "Claude Agent",
+        "version": "1.0.0"
+      },
+      "authMethods": [],
+      "capabilities": {
+        "auth": {
+          "status": {}
+        },
+        "providers": {},
+        "quota": {},
+        "session": {
+          "additionalDirectories": {},
+          "delete": {},
+          "fork": {},
+          "mcp": {
+            "acp": {},
+            "http": {},
+            "stdio": {}
+          },
+          "options": {},
+          "prompt": {
+            "embeddedContext": {},
+            "image": {}
+          },
+          "status": {},
+          "systemPrompt": {
+            "mode": {
+              "override": {}
+            }
+          },
+          "title": {}
+        }
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-root",
+      "update": {
+        "sessionUpdate": "user_message",
+        "messageId": "msg-1",
+        "content": [
+          {
+            "type": "text",
+            "text": "Plan and inspect spec.md"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-root",
+      "update": {
+        "sessionUpdate": "state_update",
+        "state": "running",
+        "background": []
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-root",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "agent_outer",
+        "title": "Plan the work",
+        "description": "Planner",
+        "capabilities": {
+          "cancel": {}
+        },
+        "state": {
+          "state": "running",
+          "background": []
+        }
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-root",
+      "update": {
+        "sessionUpdate": "session_message",
+        "messageId": "toolu_outer",
+        "senderSessionId": "sess-root",
+        "recipientSessionId": "agent_outer",
+        "recipientMessageId": "toolu_outer",
+        "content": [
+          {
+            "type": "text",
+            "text": "Plan it"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "agent_outer",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "agent_inner",
+        "title": "Read the spec",
+        "description": "Explore",
+        "capabilities": {
+          "cancel": {}
+        },
+        "state": {
+          "state": "running",
+          "background": []
+        }
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "agent_inner",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "toolu_grandchild_read",
+        "title": "Read File",
+        "name": "Read",
+        "kind": "read",
+        "status": "pending",
+        "content": [],
+        "locations": [],
+        "rawInput": {},
+        "_meta": {
+          "claudeCode": {
+            "parentToolUseId": "toolu_inner"
+          }
+        }
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "agent_inner",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "toolu_grandchild_read",
+        "status": "completed",
+        "locations": [
+          {
+            "path": "/spec.md",
+            "line": 1
+          }
+        ],
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "1\tspec"
+            }
+          }
+        ],
+        "rawOutput": "1\tspec"
+      }
+    }
+  },
+  {
+    "model": "UpdateSessionNotification",
+    "payload": {
+      "sessionId": "sess-root",
+      "update": {
+        "sessionUpdate": "state_update",
+        "state": "idle",
+        "stopReason": "end_turn",
+        "background": []
+      }
+    }
+  }
+]

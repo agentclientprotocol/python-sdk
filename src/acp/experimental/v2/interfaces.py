@@ -103,6 +103,9 @@ class Agent(Protocol):
         **kwargs: Any,
     ) -> schema.ForkSessionResponse: ...
 
+    @param_model(schema.RewindSessionRequest, method=AGENT_METHODS["session_rewind"], default_result={})
+    async def rewind_session(self, session_id: str, cursor_id: str, **kwargs: Any) -> schema.RewindSessionResponse: ...
+
     @param_model(schema.ResumeSessionRequest, method=AGENT_METHODS["session_resume"])
     async def resume_session(
         self,
@@ -149,6 +152,9 @@ class Agent(Protocol):
 
     @param_model(schema.AuthStatusRequest, method=AGENT_METHODS["auth_status"])
     async def auth_status(self, **kwargs: Any) -> schema.AuthStatusResponse: ...
+
+    @param_model(schema.QuotaStatusRequest, method=AGENT_METHODS["quota_status"])
+    async def quota_status(self, **kwargs: Any) -> schema.QuotaStatusResponse: ...
 
     @param_model(schema.ArchiveSessionRequest, method=AGENT_METHODS["session_archive"], default_result={})
     async def archive_session(self, session_id: str, **kwargs: Any) -> schema.ArchiveSessionResponse: ...
@@ -251,6 +257,11 @@ class Client(Protocol):
         accounts: list[schema.AuthAccount] | None = None,
         **kwargs: Any,
     ) -> None: ...
+
+    @param_model(
+        schema.QuotaStatusUpdateNotification, method=CLIENT_METHODS["quota_status_update"], kind="notification"
+    )
+    async def quota_status_update(self, pools: list[schema.QuotaPool], **kwargs: Any) -> None: ...
 
     async def ext_method(self, method: str, params: Any) -> Any: ...
 

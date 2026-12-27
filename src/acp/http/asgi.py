@@ -30,14 +30,19 @@ if TYPE_CHECKING:
 __all__ = ["create_asgi_app"]
 
 
-def create_asgi_app(agent_factory: AgentFactory | AgentProtocolRouter, *, path: str = ACP_ENDPOINT_PATH) -> Starlette:
+def create_asgi_app(
+    agent_factory: AgentFactory | AgentProtocolRouter,
+    *,
+    path: str = ACP_ENDPOINT_PATH,
+    use_unstable_protocol: bool = False,
+) -> Starlette:
     """Create a Starlette app with one agent instance per connection.
 
     The app handles POST/GET/DELETE and WebSocket at ``path`` (default: /acp).
     The path is relative to any parent mount. When mounting the app, enter its
     lifespan from the parent lifespan too.
     """
-    server = AcpServer(agent_factory)
+    server = AcpServer(agent_factory, use_unstable_protocol=use_unstable_protocol)
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
@@ -47,7 +52,7 @@ def create_asgi_app(agent_factory: AgentFactory | AgentProtocolRouter, *, path: 
             await server.close()
 
     async def websocket(websocket: WebSocket) -> None:
-        await handle_websocket(agent_factory, websocket)
+        await handle_websocket(agent_factory, websocket, use_unstable_protocol=use_unstable_protocol)
 
     return Starlette(
         routes=[

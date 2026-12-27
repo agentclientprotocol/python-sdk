@@ -1,0 +1,22 @@
+{
+  "sessionUpdate": "usage_update",
+  "used": 100,
+  "size": 200000,
+  "cost": {
+    "amount": 0.02,
+    "currency": "USD"
+  },
+  "cumulativeUsage": {
+    "totalTokens": 250,
+    "inputTokens": 200,
+    "outputTokens": 50,
+    "models": [
+      {
+        "model": "claude-sonnet-4-6",
+        "usage": {
+          "totalTokens": 250
+        }
+      }
+    ]
+  }
+}

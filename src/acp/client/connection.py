@@ -52,6 +52,8 @@ from ..schema import (
     NewSessionResponse,
     PromptRequest,
     PromptResponse,
+    QuotaStatusRequest,
+    QuotaStatusResponse,
     ResourceContentBlock,
     ResumeSessionRequest,
     ResumeSessionResponse,
@@ -448,6 +450,15 @@ class ClientSideConnection:
             AGENT_METHODS["auth_status"],
             AuthStatusRequest(field_meta=kwargs or None),
             AuthStatusResponse,
+        )
+
+    @param_model(QuotaStatusRequest)
+    async def quota_status(self, **kwargs: Any) -> QuotaStatusResponse:
+        return await request_model(
+            self._conn,
+            AGENT_METHODS["quota_status"],
+            QuotaStatusRequest(field_meta=kwargs or None),
+            QuotaStatusResponse,
         )
 
     @param_model(ListProvidersRequest)

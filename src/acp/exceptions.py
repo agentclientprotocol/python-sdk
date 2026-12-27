@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic import BaseModel
+
 __all__ = ["RequestError"]
 
 
@@ -41,6 +43,21 @@ class RequestError(Exception):
     def resource_not_found(cls, uri: str | None = None) -> RequestError:
         data = {"uri": uri} if uri is not None else None
         return cls(-32002, "Resource not found", data)
+
+    @classmethod
+    def session_not_found(cls, session_id: str) -> RequestError:
+        return cls(-32002, "Resource not found", {"sessionId": session_id})
+
+    @classmethod
+    def quota_exceeded(cls, data: dict[str, Any] | BaseModel | None = None) -> RequestError:
+        payload = (
+            data.model_dump(mode="json", by_alias=True, exclude_none=True) if isinstance(data, BaseModel) else data
+        )
+        return cls(-32003, "Quota exceeded", payload)
+
+    @classmethod
+    def overloaded(cls, data: dict[str, Any] | None = None) -> RequestError:
+        return cls(-32004, "Overloaded", data)
 
     @classmethod
     def unsupported_protocol_version(cls, requested: int, supported: list[int]) -> RequestError:

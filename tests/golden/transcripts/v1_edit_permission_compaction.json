@@ -1,0 +1,276 @@
+[
+  {
+    "model": "InitializeRequest",
+    "payload": {
+      "protocolVersion": 1,
+      "clientCapabilities": {
+        "fs": {
+          "readTextFile": true,
+          "writeTextFile": true
+        },
+        "terminal": true
+      },
+      "clientInfo": {
+        "name": "zed-client",
+        "version": "1.0.0"
+      }
+    }
+  },
+  {
+    "model": "InitializeResponse",
+    "payload": {
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "loadSession": true,
+        "promptCapabilities": {
+          "image": true,
+          "embeddedContext": true
+        },
+        "mcpCapabilities": {
+          "http": true,
+          "sse": true
+        },
+        "auth": {
+          "logout": {},
+          "status": {}
+        },
+        "quota": {},
+        "sessionCapabilities": {
+          "close": {},
+          "delete": {},
+          "fork": {},
+          "list": {},
+          "options": {},
+          "resume": {},
+          "title": {}
+        }
+      },
+      "agentInfo": {
+        "name": "claude-agent-acp",
+        "title": "Claude Agent",
+        "version": "0.107.3"
+      },
+      "authMethods": []
+    }
+  },
+  {
+    "model": "AuthStatusUpdateNotification",
+    "payload": {
+      "state": "authenticated",
+      "accounts": [
+        {
+          "label": "Anthropic API key",
+          "active": true,
+          "description": "ANTHROPIC_API_KEY",
+          "_meta": {
+            "claudeCode": {
+              "kind": "api_key"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "model": "SessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "available_commands_update",
+        "availableCommands": [
+          {
+            "name": "mcp",
+            "description": "Show the MCP servers and their status",
+            "input": {
+              "hint": "[reconnect|enable|disable]"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "model": "SessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "toolu_edit",
+        "title": "Edit",
+        "name": "Edit",
+        "kind": "edit",
+        "status": "pending",
+        "content": [],
+        "locations": [],
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Edit"
+          }
+        }
+      }
+    }
+  },
+  {
+    "model": "RequestPermissionRequest",
+    "payload": {
+      "sessionId": "sess-1",
+      "toolCall": {
+        "toolCallId": "toolu_edit",
+        "title": "Edit src/app.ts",
+        "rawInput": {
+          "file_path": "/workspace/src/app.ts"
+        },
+        "content": [
+          {
+            "type": "diff",
+            "path": "/workspace/src/app.ts",
+            "newText": "const value = 2;",
+            "oldText": null,
+            "_meta": {
+              "jetbrains": {
+                "air": {
+                  "diffPatch": {
+                    "format": "git_patch",
+                    "version": 1
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "options": [
+        {
+          "optionId": "allow-once",
+          "name": "Yes",
+          "kind": "allow_once"
+        },
+        {
+          "optionId": "reject-once",
+          "name": "No",
+          "kind": "reject_once"
+        }
+      ],
+      "_meta": {
+        "jetbrains": {
+          "air": {
+            "permission": {
+              "title": "Edit src/app.ts",
+              "version": 1
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "model": "SessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "toolu_edit",
+        "status": "completed",
+        "content": [
+          {
+            "type": "diff",
+            "path": "/workspace/src/app.ts",
+            "oldText": "const value = 1;",
+            "newText": "const value = 2;"
+          }
+        ],
+        "locations": [
+          {
+            "path": "/workspace/src/app.ts",
+            "line": 1
+          }
+        ],
+        "rawOutput": "Updated /workspace/src/app.ts"
+      }
+    }
+  },
+  {
+    "model": "SessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "compaction_update",
+        "compactionId": "00000000-0000-4000-8000-000000000001",
+        "status": "in_progress",
+        "_meta": {
+          "jetbrains": {
+            "air": {
+              "contextCompaction": {
+                "version": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "model": "SessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "compaction_summary_chunk",
+        "compactionId": "00000000-0000-4000-8000-000000000001",
+        "content": {
+          "type": "text",
+          "text": "Edited src/app.ts."
+        }
+      }
+    }
+  },
+  {
+    "model": "SessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "compaction_update",
+        "compactionId": "00000000-0000-4000-8000-000000000001",
+        "status": "completed"
+      }
+    }
+  },
+  {
+    "model": "SessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "token_usage",
+        "model": "claude-sonnet-4-6",
+        "usage": {
+          "totalTokens": 120,
+          "inputTokens": 90,
+          "outputTokens": 30
+        }
+      }
+    }
+  },
+  {
+    "model": "SessionNotification",
+    "payload": {
+      "sessionId": "sess-1",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 100,
+        "size": 200000,
+        "cost": {
+          "amount": 0.01,
+          "currency": "USD"
+        },
+        "cumulativeUsage": {
+          "totalTokens": 120
+        }
+      }
+    }
+  },
+  {
+    "model": "PromptResponse",
+    "payload": {
+      "stopReason": "end_turn"
+    }
+  }
+]
