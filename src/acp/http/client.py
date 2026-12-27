@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from .._jsonrpc import error_response
 from .._sse import parse_sse_stream
 from ..exceptions import RequestError
+from ..meta import AGENT_METHODS
 from .protocol import (
     CONNECTION_ID_HEADER,
     CONTENT_TYPE_JSON,
@@ -86,6 +87,8 @@ class _HttpStreamTransport:
         self._session_streams: set[str] = set()
         # Pending session/load and session/resume requests, keyed by request id.
         self._pending_loads: dict[str, str] = {}
+        # Pending client->server requests expecting replies on a session SSE stream.
+        self._pending_session_requests: dict[str, tuple[Any, str]] = {}
         # Incoming server->client requests with a sessionId, so responses echo Acp-Session-Id.
         self._server_request_sessions: dict[str, str] = {}
 
@@ -99,14 +102,20 @@ class _HttpStreamTransport:
             return
         key = None
         session_id = session_id_from_message(message)
-        if session_id is not None and "id" in message and message.get("method") in SESSION_ATTACH_METHODS:
-            key = message_id_key(message["id"])
-            self._pending_loads[key] = session_id
+        method = message.get("method")
+        if session_id is not None and "id" in message and method is not None:
+            if method in SESSION_ATTACH_METHODS:
+                key = message_id_key(message["id"])
+                self._pending_loads[key] = session_id
+            elif method != AGENT_METHODS["session_fork"]:
+                key = message_id_key(message["id"])
+                self._pending_session_requests[key] = (message["id"], session_id)
         try:
             await self._send_post(message)
         except BaseException:
             if key is not None:
                 self._pending_loads.pop(key, None)
+                self._pending_session_requests.pop(key, None)
             raise
 
     async def receive(self) -> dict[str, Any] | None:
@@ -120,6 +129,7 @@ class _HttpStreamTransport:
             return
         self._closed = True
         self._pending_loads.clear()
+        self._pending_session_requests.clear()
         self._server_request_sessions.clear()
         for task in list(self._stream_tasks):
             task.cancel()
@@ -225,11 +235,21 @@ class _HttpStreamTransport:
         """
         if session_id is not None:
             self._session_streams.discard(session_id)
+            if not self._closed:
+                self._reject_pending_session_requests(session_id)
             return
         if not self._closed:
             self._pending_loads.clear()
+            self._pending_session_requests.clear()
             self._server_request_sessions.clear()
             self._inbox.put_nowait(_EOF)
+
+    def _reject_pending_session_requests(self, session_id: str) -> None:
+        error = RequestError(-32603, "Session SSE stream closed", {"sessionId": session_id})
+        for key, (request_id, pending_session_id) in list(self._pending_session_requests.items()):
+            if pending_session_id == session_id:
+                self._pending_session_requests.pop(key, None)
+                self._inbox.put_nowait({"jsonrpc": "2.0", "id": request_id, "error": error.to_error_obj()})
 
     async def _send_protocol_error(self, error: RequestError) -> None:
         with contextlib.suppress(ConnectionError, httpx2.HTTPError, AcpHttpStatusError):
@@ -239,6 +259,7 @@ class _HttpStreamTransport:
         # Load and resume responses may omit sessionId; the ID is in the request.
         if is_response_message(message):
             key = message_id_key(message["id"])
+            self._pending_session_requests.pop(key, None)
             loaded = self._pending_loads.pop(key, None)
             if loaded is not None and "result" in message:
                 self._open_stream(session_id=loaded)
