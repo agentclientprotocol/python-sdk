@@ -35,6 +35,15 @@ Use this page as the quick orientation for the Python SDK repo. It mirrors the t
 - Run `make test` (or `uv run python -m pytest`) before committing and include reproduction steps for new fixtures.
 - Gemini CLI checks are opt-in: set `ACP_ENABLE_GEMINI_TESTS=1` and optionally `ACP_GEMINI_BIN=/path/to/gemini` to exercise `tests/test_gemini_example.py`.
 
+## Contribution Grounding
+
+Follow [Where your help matters most](CONTRIBUTING.md#where-your-help-matters-most) before filing issues or proposing changes:
+
+- **Ground every change in reality:** Prefer issues and PRs backed by a real downstream problem, an upstream ACP spec/TCK requirement, an established pattern in another ACP SDK (TypeScript/Rust/Java), or a mature idiom in a peer Python protocol SDK (such as the MCP Python SDK).
+- **Do not scan for speculative issues or PRs:** Avoid scanning the repository to file issues or open PRs for defensive/preventative hardening, synthetic multi-step edge cases, hot-path deep copies, large boilerplate doc scripts, or Python-only wire extensions without an upstream spec.
+- **Stop when uncertain:** If a finding is technically reproducible in isolation but lacks a clear real-world use case, check with the human contributor or start a Discussion instead of filing an issue or opening a PR—ungrounded issues and PRs may be closed without feedback.
+- **Human accountability:** Keep submissions small, focused, and honest about what was actually verified; never fabricate test results or claim unexecuted checks passed.
+
 ## PR Checklist
 
 - Use Conventional Commit prefixes (`feat:`, `fix:`, `docs:`, etc.) and call out schema regenerations explicitly.
