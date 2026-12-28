@@ -465,3 +465,73 @@ async def test_client_sends_session_header_for_all_session_params_and_responses(
     finally:
         await transport.close()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx2.ConnectError, httpx2.ReadError, httpx2.RemoteProtocolError])
+async def test_send_raises_connection_error_when_server_is_gone(error: type[httpx2.TransportError]) -> None:
+    server = FakeServer()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and json.loads(request.content).get("method") != "initialize":
+            raise error("server gone", request=request)
+        return server.handler(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        transport = create_http_stream("http://testserver/acp", client=client)
+        try:
+            await transport.send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
+            with pytest.raises(ConnectionError, match="Transport closed"):
+                await transport.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+        finally:
+            await transport.close()
+
+
+@pytest.mark.asyncio
+async def test_send_keeps_timeout_errors() -> None:
+    server = FakeServer()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and json.loads(request.content).get("method") != "initialize":
+            raise httpx2.ReadTimeout("slow", request=request)
+        return server.handler(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        transport = create_http_stream("http://testserver/acp", client=client)
+        try:
+            await transport.send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
+            with pytest.raises(httpx2.ReadTimeout):
+                await transport.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+        finally:
+            await transport.close()
+
+
+@pytest.mark.asyncio
+async def test_drops_response_quietly_when_server_is_gone_during_request(caplog: pytest.LogCaptureFixture) -> None:
+    server = FakeServer()
+    started, finish, replied = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and json.loads(request.content).get("id") == "from-agent":
+            replied.set()
+            raise httpx2.ConnectError("server gone", request=request)
+        return server.handler(request)
+
+    async def slow(method: str, params: Any, is_notification: bool) -> None:
+        started.set()
+        await finish.wait()
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        connection = Connection(slow, create_http_stream("http://testserver/acp", client=client))
+        try:
+            await connection.send_request("initialize", {})
+            server.push_conn({"jsonrpc": "2.0", "id": "from-agent", "method": "ask", "params": {}})
+            await asyncio.wait_for(started.wait(), timeout=1)
+            server.conn_stream.put_nowait(None)
+            await asyncio.wait_for(connection.main_loop(), timeout=1)
+            finish.set()
+            await asyncio.wait_for(replied.wait(), timeout=1)
+            await asyncio.sleep(0.05)
+            assert "Background task failed" not in caplog.text
+        finally:
+            await connection.close()

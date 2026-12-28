@@ -183,7 +183,11 @@ class _HttpStreamTransport:
             # Keep session/load deferred so connection-stream replay finishes first.
             if not is_response_message(message) and method != LOAD_SESSION_METHOD:
                 self._open_stream(session_id=session_id)
-        response = await self._client.post(self._url, json=message, headers=headers)
+        try:
+            response = await self._client.post(self._url, json=message, headers=headers)
+        except (httpx2.NetworkError, httpx2.RemoteProtocolError) as exc:
+            # The server is unreachable or dropped the connection. Timeouts keep their own type.
+            raise ConnectionError("Transport closed") from exc
         if response.status_code not in (200, 202):
             raise AcpHttpStatusError(response.status_code, f"POST {method} failed")
         # Some servers may answer initialize-like 200 bodies; for 200 with a body enqueue it.
