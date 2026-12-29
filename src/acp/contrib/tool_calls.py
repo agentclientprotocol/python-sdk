@@ -173,10 +173,10 @@ class _TrackedToolCall:
             )
             kwargs["locations"] = _copy_model_list(seq_locations)
         if raw_input is not UNSET:
-            self.raw_input = raw_input
+            self.raw_input = raw_input if raw_input is not None else self.raw_input
             kwargs["rawInput"] = raw_input
         if raw_output is not UNSET:
-            self.raw_output = raw_output
+            self.raw_output = raw_output if raw_output is not None else self.raw_output
             kwargs["raw_output"] = raw_output
         return ToolCallProgress(session_update="tool_call_update", tool_call_id=self.tool_call_id, **kwargs)
 
