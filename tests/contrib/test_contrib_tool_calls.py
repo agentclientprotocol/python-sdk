@@ -76,16 +76,23 @@ def test_tracker_preserves_json_raw_payload_values(payload: object) -> None:
     assert tracker.tool_call_model("external").raw_output == payload
 
 
-def test_tracker_progress_can_clear_raw_payloads() -> None:
-    tracker = ToolCallTracker()
-    tracker.start("external", title="Run", raw_input={"old": True}, raw_output={"old": True})
+def test_tracker_and_snapshot_keep_raw_payloads_on_null_update() -> None:
+    tracker = ToolCallTracker(id_factory=lambda: "call")
+    accumulator = SessionAccumulator()
+    start = tracker.start("external", title="Run", raw_input={"old": True}, raw_output={"old": True})
+    accumulator.apply(SessionNotification(session_id="s", update=start))
 
-    progress = tracker.progress("external", raw_input=None, raw_output=None)
+    populated = tracker.progress("external", raw_input=[], raw_output=False)
+    accumulator.apply(SessionNotification(session_id="s", update=populated))
+    progress = tracker.progress("external", status="completed", raw_input=None, raw_output=None)
+    snapshot = accumulator.apply(SessionNotification(session_id="s", update=progress))
 
     assert progress.raw_input is None
     assert progress.raw_output is None
-    assert tracker.view("external").raw_input is None
-    assert tracker.view("external").raw_output is None
+    for view in (tracker.view("external"), tracker.tool_call_model("external"), snapshot.tool_calls["call"]):
+        assert view.status == "completed"
+        assert view.raw_input == []
+        assert view.raw_output is False
 
 
 def test_tracker_and_snapshot_distinguish_cleared_tool_collections_from_omitted() -> None:
