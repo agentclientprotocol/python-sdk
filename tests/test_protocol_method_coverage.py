@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from acp import connect_to_agent, schema
+from acp import PROTOCOL_VERSION, connect_to_agent, schema
 from acp._transport import Transport, memory_transport_pair
 from acp.agent.connection import AgentSideConnection
 from acp.client.connection import ClientSideConnection
@@ -446,8 +446,17 @@ async def test_token_usage_and_cumulative_usage_roundtrip(server, agent, client)
         AgentSideConnection(
             agent, server.server_writer, server.server_reader, use_unstable_protocol=True, observers=[events.append]
         ) as agent_side,
-        connect_to_agent(client, server.client_writer, server.client_reader, use_unstable_protocol=True),
+        connect_to_agent(client, server.client_writer, server.client_reader, use_unstable_protocol=True) as connection,
     ):
+        await connection.initialize(
+            protocol_version=PROTOCOL_VERSION,
+            client_capabilities=schema.ClientCapabilities(
+                session=schema.ClientSessionCapabilities(token_usage=schema.TokenUsageCapabilities())
+            ),
+        )
+        init = next(event.message for event in events if event.message.get("method") == "initialize")
+        assert init["params"]["clientCapabilities"]["session"]["tokenUsage"] == {}
+
         token_update = schema.SessionUpdateTokenUsage(
             usage=schema.Usage(total_tokens=42),
             model="claude-sonnet-4-6",
@@ -479,7 +488,9 @@ async def test_token_usage_and_cumulative_usage_roundtrip(server, agent, client)
     ]
     assert "cumulative_usage" not in received[2][1].model_fields_set
     assert "cumulative_usage" in received[3][1].model_fields_set
-    wire_updates = [event.message["params"]["update"] for event in events if event.direction == "outgoing"]
+    wire_updates = [
+        event.message["params"]["update"] for event in events if event.message.get("method") == "session/update"
+    ]
     assert "cumulativeUsage" not in wire_updates[2]
     assert wire_updates[3]["cumulativeUsage"] is None
 
