@@ -85,6 +85,35 @@ notification = SessionNotification.model_validate(payload, context=WIRE_VALIDATI
 
 Upstream `schema-v1.39.1` and `schema-v2.0.0-beta.9` removed `PromptResponse.usage` (v1) and `IdleSessionStateUpdate.usage` (v2) in favor of `SessionUpdateTokenUsage` (v1) and `TokenUsageUpdate` (v2). Because Pydantic ignores extra fields by default, passing `usage=...` no longer populates `.usage` and raises `AttributeError` when accessed later.
 
+In v1, enable `use_unstable_protocol=True` on both connections. A client that handles
+`SessionUpdateTokenUsage` in its `session_update` callback opts in during initialization:
+
+```python
+from acp import PROTOCOL_VERSION, schema
+
+await conn.initialize(
+    protocol_version=PROTOCOL_VERSION,
+    client_capabilities=schema.ClientCapabilities(
+        session=schema.ClientSessionCapabilities(token_usage=schema.TokenUsageCapabilities())
+    ),
+)
+```
+
+On the agent, save the `client_capabilities` received by `initialize` for that connection.
+Send a separate update for each completed model call only if the client advertised
+`session.tokenUsage`. An empty object means support. An omitted or null value does not.
+
+```python
+session = client_capabilities.session if client_capabilities is not None else None
+if session is not None and session.token_usage is not None:
+    await conn.session_update(
+        session_id=session_id,
+        update=schema.SessionUpdateTokenUsage(
+            usage=schema.Usage(input_tokens=30, output_tokens=12, total_tokens=42),
+        ),
+    )
+```
+
 ### 3. Opt in to piped `stderr` when spawning stdio subprocesses
 
 `spawn_agent_process`, `spawn_client_process`, and `spawn_stdio_transport` now inherit the parent's `stderr` by default instead of opening an unread pipe that can deadlock noisy child processes. Callers that read `proc.stderr` must request a pipe explicitly:
